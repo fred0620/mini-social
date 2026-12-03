@@ -1,0 +1,26 @@
+{
+  "student": "B12345678",
+  "decisions": [
+    {"topic": "timeline", "options": ["fan-out on write", "fan-out on read", "hybrid"], "chosen": "hybrid",
+     "tradeoff": "一般帳號寫入時推送；粉絲數超過門檻的帳號改為讀取時合併，避免一次發文寫入數千個 timeline。",
+     "test": "tests/test_timeline.py::test_celebrity_post_visible",
+     "failure": {"symptom": "celebrity 發文後 10 秒內有粉絲看不到", "root_cause": "推送 worker 單執行緒且沒有重試", "fix_commit": "abc1234"}},
+    {"topic": "counter", "options": ["...", "..."], "chosen": "...", "tradeoff": "...", "test": "tests/<file>::<name>", "failure": {"symptom": "...", "root_cause": "...", "fix_commit": "<sha>"}},
+    {"topic": "ordering", "...": "同上，每個 topic 至少一個決策：timeline, counter, ordering, partition, cache, fault"}
+  ],
+  "guarantees": [
+    {"operation": "post", "consistency": "strong", "mechanism": "寫入 primary 後才回 201", "verified_by": "tests/<file>::<name>"},
+    {"operation": "read_timeline", "consistency": "eventual", "max_staleness_s": 2, "mechanism": "...", "verified_by": "tests/<file>::<name>"},
+    {"operation": "reply / like / follow / read_post", "...": "六個操作 post, reply, like, follow, read_timeline, read_post 各一列；consistency 為 strong、read_your_writes、eventual 三選一"}
+  ],
+  "ai_usage": "用了哪些 AI 工具、各用在哪裡（例如：用 Claude 產生 Lua script 初稿，之後自己改並補測試）。沒有使用請寫「未使用」。不超過 200 字。",
+  "fault_scope": {"app_instance": true, "data_node": true, "host": false, "az": false},
+  "evaluation": {
+    "baseline_tag": "baseline", "final_tag": "final",
+    "bottleneck": "<量到的證據，例如 timeline 讀取 p99 與 Redis CPU>",
+    "improvement": "<改了什麼、為什麼>",
+    "before": {"throughput_r": 0.8, "read_p99_ms": 900, "cost_usd_month": 40},
+    "after": {"throughput_r": 1.6, "read_p99_ms": 300, "cost_usd_month": 45},
+    "guarantee_impact": "<對五項 guarantee 的影響>"
+  }
+}

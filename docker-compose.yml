@@ -1,0 +1,46 @@
+# Mini Social starter template. Rules are enforced by tools/check_repo.py.
+#  - `entry` is the only service that publishes a host port (8080) and carries label entry=true.
+#  - Service name `app` must stay `app`: the grader runs `docker compose up --scale app=3`.
+#  - Every service needs a `role` label (app | worker | data | other) and deploy.resources.limits (cpus + memory).
+#  - Total limits (with app x3) must stay within 6 vCPU / 4 GB.
+#  - At least 3 services with role=data; use named volumes only.
+#  - Pass ADMIN_TOKEN through to app as ${ADMIN_TOKEN}; never hard-code it.
+services:
+  entry:
+    image: nginx:1.27-alpine
+    ports: ["8080:8080"]
+    volumes: ["./nginx/nginx.conf:/etc/nginx/nginx.conf:ro"]
+    depends_on: [app]
+    restart: unless-stopped
+    labels: { entry: "true", role: other }
+    deploy: { resources: { limits: { cpus: "0.5", memory: 128M } } }
+
+  app:
+    build: ./app
+    restart: unless-stopped
+    environment:
+      ADMIN_TOKEN: ${ADMIN_TOKEN}
+    labels: { role: app }
+    deploy: { resources: { limits: { cpus: "1.0", memory: 256M } } }
+
+  # TODO: replace these placeholders with your own data nodes (3 or more, role=data).
+  data-1:
+    image: redis:7-alpine
+    restart: unless-stopped
+    volumes: ["d1:/data"]
+    labels: { role: data }
+    deploy: { resources: { limits: { cpus: "0.5", memory: 256M } } }
+  data-2:
+    image: redis:7-alpine
+    restart: unless-stopped
+    volumes: ["d2:/data"]
+    labels: { role: data }
+    deploy: { resources: { limits: { cpus: "0.5", memory: 256M } } }
+  data-3:
+    image: redis:7-alpine
+    restart: unless-stopped
+    volumes: ["d3:/data"]
+    labels: { role: data }
+    deploy: { resources: { limits: { cpus: "0.5", memory: 256M } } }
+
+volumes: { d1: {}, d2: {}, d3: {} }

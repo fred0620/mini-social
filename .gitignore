@@ -1,0 +1,46 @@
+# ---- OS ----
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
+
+# ---- Editors / IDE ----
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# ---- Secrets / local env ----
+# check_repo.py warns if .env is committed; ADMIN_TOKEN is injected at runtime
+.env
+.env.*
+!.env.example
+
+# ---- Docker ----
+# compose merges this file automatically -> keep local overrides out of the repo
+docker-compose.override.yml
+docker-compose.override.yaml
+compose.override.yml
+compose.override.yaml
+
+# ---- Submission artifacts (handout §9) ----
+# SUBMISSION.txt must NOT be committed (it records the final SHA)
+SUBMISSION.txt
+final.zip
+final.zip.sha256
+
+# NOTE: results/ is intentionally tracked (loadtest.json, baseline_loadtest.json, chaos.json are graded)

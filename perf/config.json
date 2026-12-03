@@ -1,0 +1,11 @@
+{
+  "tool_version": "1.2",
+  "workload_version": "w1",
+  "reference_ratio": 0.303,
+  "target_fraction": 0.7,
+  "scale_out_full_rho": 1.6,
+  "scale_out_floor_fraction": 0.25,
+  "highload_max_error_rate": 0.01,
+  "durations": { "calib_warmup": 5, "calib_measure": 20, "warmup": 15, "measure": 45, "app1_measure": 60, "highload_total": 35, "highload_warmup": 5 },
+  "_comment": "reference_ratio = T_reference(app=3) / T_calibration, measured by the TA on the grading machine; TA fills it in before the 12/1 release."
+}

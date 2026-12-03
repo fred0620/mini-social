@@ -1,0 +1,6 @@
+# Copy to SUBMISSION.txt, fill in, and upload it to NTU COOL at code freeze (handout section 9).
+# Do NOT commit it: a commit cannot contain its own SHA. The grader uses the final SHA written here.
+student_id:
+repo_url:
+baseline_commit_sha:
+final_commit_sha:

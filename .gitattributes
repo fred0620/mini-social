@@ -1,0 +1,19 @@
+# Normalize line endings to LF (Dockerfiles, shell, Makefile break with CRLF inside Linux containers)
+* text=auto eol=lf
+
+Makefile      text eol=lf
+Dockerfile*   text eol=lf
+*.sh          text eol=lf
+*.py          text eol=lf
+*.yml         text eol=lf
+*.yaml        text eol=lf
+*.conf        text eol=lf
+*.json        text eol=lf
+*.md          text eol=lf
+
+# Binary files
+*.pdf  binary
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.zip  binary

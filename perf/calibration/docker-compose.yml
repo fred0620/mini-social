@@ -1,0 +1,12 @@
+# Calibration service: fixed resources (app 1.5 cpu with 3 workers + redis 0.5 cpu), host port 8081.
+services:
+  calib-app:
+    build: .
+    ports: ["8081:8000"]
+    environment: { REDIS_URL: "redis://calib-redis:6379/0" }
+    depends_on: [calib-redis]
+    deploy: { resources: { limits: { cpus: "1.5", memory: 384M } } }
+  calib-redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "no", "--save", ""]
+    deploy: { resources: { limits: { cpus: "0.5", memory: 128M } } }

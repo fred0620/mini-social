@@ -12,4 +12,7 @@ test:
 	docker build -t mytests tests/
 	docker run --rm --add-host=host.docker.internal:host-gateway -e BASE_URL=http://host.docker.internal:8080 -e SEED=1 -e ADMIN_TOKEN=$(ADMIN_TOKEN) mytests
 
-.PHONY: up down test
+durability:
+	python3 tests/test_durability.py
+
+.PHONY: up down test durability

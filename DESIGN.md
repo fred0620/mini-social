@@ -53,7 +53,7 @@ This file is the working log of design decisions and known risks; it feeds `docs
 ### D5 故障恢復：等原容器重啟
 - 某台 Redis 被殺或暫停期間，落在該分區的請求回 503（作業允許，grader 會重試）；其餘 2/3 照常。
 - app 端：連線用服務名稱（重啟後 IP 可能改變）、短逾時、自動重連。
-- `restart: unless-stopped` 作為第二層保險；`make chaos` 以 `docker kill -s KILL` → `docker start` 模擬。
+- `restart: unless-stopped` 只處理我們程式自己崩潰的情況：**`docker kill` 不會觸發 restart policy**（12/7 demo 套件 `demo_server.py` 註明），被 kill 的容器由 grader／demo 負責 `docker start`。`make chaos` 照此以 `docker kill -s KILL` → `docker start` 模擬。
 - fault_scope：app_instance = true、data_node = true、host = false、az = false。
 - **環的成員只由設定名單決定，與「目前誰活著」無關。** 某台暫時連不到時不可把它的 key 改送別台（那台沒有資料，會讀到「不存在」並造成資料分裂，違反 G2、G3、G5）；一律回 503 等它恢復。講義 p.132：routing availability ≠ data durability。
 
@@ -152,6 +152,25 @@ This file is the working log of design decisions and known risks; it feeds `docs
 - 任何一步後當機，grader 以相同 request_id 重送即從中斷處接續；reply_id 在步驟 1 決定，重做步驟 2 不會產生第二則回覆。順序滿足 C4（內容先、索引後）。
 - 這是以「可重做步驟 + 確定性 ID」取代跨節點交易的做法（Demo 題材：回覆跨兩台如何不重複、不遺失）。
 
+## Spec Change（12/7）：`DELETE /posts/{p}` 的設計影響（草稿，待討論）
+
+規格見 `spec_change/`；公告見 `../00_說明與公告/公告/1207_SpecChange_時程_Demo方式.md`。加分 3 分（語意／3 秒內消失／不復活與容錯，後兩部分須刪除確實生效才計分），核心 ≥ 70 才計入。
+
+**公告確認的規則**
+- 回應：作者刪除 204；作者重刪 204；**非作者刪除（含已被刪之後）403**；貼文或使用者不存在 404。沒有 request body。
+- 刪除後該貼文的讀取、回覆、按讚、取消讚一律 404；作者**立刻**看不到貼文與其回覆，其他人 **3 秒內**在 `GET /posts/{p}` 與所有 timeline 看不到。
+- **不可復活**：含 kill -9、pause 之後（已確認的刪除與寫入一樣受 G5 保護）；**同一貼文的 `request_id` 重送也不能讓它復活**；author_seq 不重用。
+- **例外**：從 DELETE 送出到確認後 3 秒內，被刪貼文及其回覆不受 G3、G2(b) 檢查；其他貼文照舊。
+- 正式檢查：多位讀者同時讀、刪除與回覆競爭、刪除後 kill 一個容器再驗證。
+- 須在 design.json 的 guarantee table 加一列，並簡述改了哪些地方、花了多少時間。
+
+**設計影響**
+- **需要 tombstone**：「已刪除」須回 204／403，「從未存在」回 404，所以要留下「已刪除、作者是誰」的標記，且它和其他寫入一樣寫入 AOF（不復活、G5）。D6 的「不需要 tombstone」是針對讚／追蹤；貼文刪除是新需求，兩者不衝突。
+- **同台原子刪除**：貼文本體、讚、回覆列表、回覆本體都在貼文作者那台（D7），一段 Lua 一次刪除並寫 tombstone；與回覆的步驟 2 在同一台，天然互斥 → 並行時回覆只會是 201（刪除前寫入，隨後一起刪）或 404。
+- **`request_id` 重送不復活**：`req:{u}:{rid}` 紀錄保留，重送時直接回傳原回應，不重建貼文（現有設計自然滿足；實作時要確認不會因「貼文不存在」而走到建立流程）。
+- **散在別台的索引延後清理**：`authored:{回覆者}`、`timeline:*` 中指向已刪貼文或其回覆的項目，讀取補內容時發現貼文已刪就跳過 → 作者與其他人都立刻看不到（優於 3 秒要求）。
+- 設計原則回顧：Step 1 已提醒「不要寫死資料永遠不會消失」；目前唯一依賴此假設的是 G3 的檢查邏輯，例外規則已涵蓋。
+
 ## 已知風險與應對
 
 | 風險 | 會破壞 | 應對 | 狀態 |
@@ -174,6 +193,7 @@ This file is the working log of design decisions and known risks; it feeds `docs
 | 單台資料節點故障期間 1/3 寫入失敗 | 確認率 ≥ 95% | 回 503 讓 grader 重試；30 秒內恢復 | 已決定 |
 | 某台連不到時回傳缺一部分的 timeline | G2(b)、G4(d) | 回 503，不回部分結果（C5） | 待實作 |
 | 同一作者並行操作的 seq 與 ts 順序不一致 | G4(c) | seq 與 ts 一起配發、ts 對同作者嚴格遞增（C3） | 待設計 |
+| 測試容器評分時沒有對外網路，執行時才下載套件會失敗 | M1（測試 8 分） | 套件在 `tests/Dockerfile` build 階段裝好；code freeze 前斷網實測 | 待實作 |
 | `appendfsync always` 的效能成本未知 | 效能 | perf 實測後決定是否改 `everysec` | 待驗證 |
 
 ## 下一步

@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mini Social · Demo</title>
+<style>
+:root {
+  --bg: #f4f5f7; --card: #ffffff; --line: #e5e7eb; --line2: #d1d5db;
+  --text: #1f2328; --sub: #5f6773; --muted: #9aa1ab;
+  --accent: #4f46e5; --accent-bg: #eef0ff;
+  --ok: #0f7b55; --ok-bg: #e6f5ee; --warn: #a35f00; --warn-bg: #fff3dc; --bad: #c0362c; --bad-bg: #fdeceb;
+  --r: 10px;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { font: 15px/1.5 -apple-system, BlinkMacSystemFont, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif; color: var(--text); background: var(--bg); }
+button { font: inherit; color: inherit; cursor: pointer; }
+.app { height: 100vh; display: grid; grid-template-rows: auto 1fr; gap: 14px; padding: 14px 18px 18px; }
+
+/* status bar */
+.bar { display: flex; align-items: center; gap: 22px; background: var(--card); border: 1px solid var(--line); border-radius: var(--r); padding: 10px 16px; }
+.brand { font-weight: 600; font-size: 17px; letter-spacing: .2px; }
+.brand span { color: var(--muted); font-weight: 400; margin-left: 6px; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 12px; border-radius: 999px; font-size: 14px; font-weight: 500; }
+.pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.pill.ok { color: var(--ok); background: var(--ok-bg); } .pill.warn { color: var(--warn); background: var(--warn-bg); }
+.pill.bad { color: var(--bad); background: var(--bad-bg); } .pill.idle { color: var(--sub); background: var(--bg); }
+.metric { display: flex; flex-direction: column; line-height: 1.2; }
+.metric b { font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.metric small { color: var(--muted); font-size: 12px; }
+.dots { display: flex; gap: 5px; margin-top: 3px; }
+.dots i { width: 11px; height: 11px; border-radius: 50%; background: var(--ok); }
+.dots i.down { background: transparent; border: 2px solid var(--bad); }
+.spark { margin-left: auto; display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 12px; }
+.ghost { background: none; border: 1px solid var(--line2); border-radius: 8px; padding: 5px 12px; font-size: 13px; color: var(--sub); }
+.ghost:hover { background: var(--bg); }
+
+/* layout */
+.main { min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 14px; }
+.left { min-height: 0; display: grid; grid-template-rows: minmax(0, 1fr) auto; gap: 14px; }
+.accounts { min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
+
+/* account */
+.acct { min-height: 0; display: flex; flex-direction: column; background: var(--card); border: 1px solid var(--line); border-radius: var(--r); }
+.acct header { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+.av { flex: none; width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; font-weight: 600; font-size: 14px; }
+.av.sm { width: 26px; height: 26px; font-size: 12px; }
+.c0 { background: #e9e7ff; color: #4338ca; } .c1 { background: #dff3ea; color: #0f6b4b; } .c2 { background: #fdebd8; color: #9a4b07; } .cx { background: #eceef1; color: #5f6773; }
+.acct .who b { font-size: 16px; font-weight: 600; display: block; line-height: 1.2; }
+.acct .who small { color: var(--muted); font-size: 12px; }
+.acct .count { margin-left: auto; color: var(--muted); font-size: 12px; }
+.composer { display: flex; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+.composer input { flex: 1; font: inherit; border: 1px solid var(--line2); border-radius: 8px; padding: 7px 12px; outline: none; }
+.composer input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-bg); }
+.composer.hint input { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-bg); }
+.primary { background: var(--accent); color: #fff; border: none; border-radius: 8px; padding: 7px 16px; font-weight: 500; }
+.primary:hover { filter: brightness(1.08); }
+.feed { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 16px 10px; }
+.empty { color: var(--muted); font-size: 14px; padding: 18px 0; text-align: center; }
+.item { display: flex; gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.item:last-child { border-bottom: none; }
+.item.reply { padding-left: 36px; }
+.item.new { animation: flash 1.6s ease-out; }
+@keyframes flash { from { background: var(--accent-bg); } to { background: transparent; } }
+.item .body { min-width: 0; flex: 1; }
+.item .top { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+.item .top b { font-weight: 600; font-size: 14px; }
+.item .top small { color: var(--muted); font-size: 12px; }
+.item .text { margin-top: 1px; word-break: break-word; }
+.item .meta { display: flex; gap: 14px; margin-top: 3px; color: var(--sub); font-size: 13px; }
+.item .meta button { display: inline-flex; align-items: center; gap: 5px; background: none; border: none; padding: 3px 8px; margin-left: -8px; border-radius: 999px; color: var(--sub); font-size: 13px; }
+.item .meta button:hover { background: var(--bg); color: var(--text); }
+.item .meta button.liked { color: #d6336c; }
+.item .meta button.liked svg.ic { fill: #d6336c; }
+.item .meta button.like:hover { color: #d6336c; }
+.item .meta button.del { margin-left: auto; color: var(--muted); }
+.item .meta button.del:hover { color: var(--bad); background: var(--bad-bg); }
+.rbox { display: flex; gap: 8px; margin: 6px 0 4px; }
+.rbox input { flex: 1; font: inherit; font-size: 14px; border: 1px solid var(--line2); border-radius: 8px; padding: 5px 10px; outline: none; }
+.rbox input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-bg); }
+.rbox button { padding: 5px 12px; font-size: 13px; }
+.tag { font-size: 11.5px; font-weight: 500; padding: 1px 8px; border-radius: 999px; white-space: nowrap; }
+.tag.ok { color: var(--ok); background: var(--ok-bg); } .tag.warn { color: var(--warn); background: var(--warn-bg); } .tag.bad { color: var(--bad); background: var(--bad-bg); }
+svg.ic { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+
+/* steps */
+.steps { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
+.step { text-align: left; background: var(--card); border: 1px solid var(--line); border-radius: var(--r); padding: 11px 12px 12px; display: flex; flex-direction: column; gap: 4px; transition: border-color .15s, box-shadow .15s; }
+.step:hover { border-color: var(--line2); box-shadow: 0 2px 8px rgba(17,24,39,.06); }
+.step .head { display: flex; align-items: center; gap: 8px; }
+.num { width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; font-weight: 600; background: var(--bg); color: var(--sub); }
+.g { margin-left: auto; font-size: 11.5px; color: var(--accent); background: var(--accent-bg); padding: 1px 8px; border-radius: 999px; font-weight: 500; }
+.g.opt { color: var(--sub); background: var(--bg); }
+.step .title { font-weight: 600; font-size: 14.5px; }
+.step .desc { color: var(--sub); font-size: 12.5px; line-height: 1.4; min-height: 35px; }
+.step .res { margin-top: 2px; font-size: 12.5px; display: flex; align-items: flex-start; gap: 6px; min-height: 36px; line-height: 1.4; }
+.step .res .st { flex: none; font-weight: 600; }
+.step.idle .res { color: var(--muted); }
+.step.run { border-color: var(--accent); } .step.run .num { background: var(--accent); color: #fff; } .step.run .res { color: var(--accent); }
+.step.pass .num { background: var(--ok); color: #fff; } .step.pass .res .st { color: var(--ok); }
+.step.fail { border-color: #f2b8b3; } .step.fail .num { background: var(--bad); color: #fff; } .step.fail .res .st { color: var(--bad); }
+.step.na .num { background: var(--muted); color: #fff; } .step.na .res { color: var(--sub); }
+.step .res .d { color: var(--sub); }
+
+/* timeline */
+.tl { min-height: 0; display: flex; flex-direction: column; background: var(--card); border: 1px solid var(--line); border-radius: var(--r); }
+.tl header { display: flex; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--line); font-weight: 600; }
+.tl header small { margin-left: auto; color: var(--muted); font-weight: 400; font-size: 12px; }
+.events { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 16px 12px; }
+.ev { position: relative; padding: 7px 0 9px 20px; }
+.ev::before { content: ""; position: absolute; left: 4px; top: 0; bottom: 0; width: 1px; background: var(--line); }
+.ev::after { content: ""; position: absolute; left: 0; top: 12px; width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+.ev.skip::after { background: #c9cdd3; } .ev.skip .t b { color: var(--sub); font-weight: 400; }
+.ev.ok::after { background: var(--ok); } .ev.warn::after { background: #e39b16; } .ev.bad::after { background: var(--bad); } .ev.info::after { background: var(--accent); }
+.ev .t { display: flex; gap: 8px; align-items: baseline; }
+.ev .t b { font-weight: 500; font-size: 14px; }
+.ev .t time { margin-left: auto; color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.ev .d { color: var(--sub); font-size: 12.5px; line-height: 1.4; }
+.ev.fresh { animation: flash 1.6s ease-out; }
+@media (max-width: 1300px) { .steps { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 1000px) {
+  .app { height: auto; } .main { grid-template-columns: minmax(0, 1fr); } .left { grid-template-rows: auto auto; }
+  .accounts { height: 70vh; } .tl { height: 320px; } .bar { flex-wrap: wrap; gap: 14px; } .spark { margin-left: 0; }
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="bar">
+    <div class="brand">Mini Social<span>Demo</span></div>
+    <div id="pill" class="pill idle">準備中</div>
+    <div class="metric"><b id="rate">–</b><small>近 10 秒成功率</small></div>
+    <div class="metric"><b id="p50">–</b><small>延遲中位數</small></div>
+    <div class="metric"><div class="dots" id="dots"></div><small id="appsLabel">app 容器</small></div>
+    <div class="spark"><span>近 60 秒</span><svg id="spark" width="180" height="30" viewBox="0 0 180 30"></svg></div>
+    <button class="ghost" onclick="location.reload()">重新開始</button>
+  </div>
+  <div class="main">
+    <div class="left">
+      <div class="accounts">
+        <section class="acct" id="acct0"></section>
+        <section class="acct" id="acct1"></section>
+      </div>
+      <div class="steps" id="steps"></div>
+    </div>
+    <aside class="tl">
+      <header>時間軸<small id="clock">00:00</small></header>
+      <div class="events" id="events"></div>
+    </aside>
+  </div>
+</div>
+<script>
+const LIMIT_FRESH = 3.0;                    // seconds (G4 freshness, also the Spec Change deadline)
+const T0 = performance.now();
+const tag = Math.random().toString(36).slice(2, 6);
+const U = { a: "alice_" + tag, b: "bob_" + tag, c: "carol_" + tag, fans: Array.from({ length: 20 }, (_, i) => `fan${String(i + 1).padStart(2, "0")}_${tag}`) };
+const NAMES = [U.a, U.b];
+const calls = [];                           // {t, ok, ms}
+const acked = new Set(), deleted = new Set();
+const sentAt = {};                          // id -> {t, side}
+const arrival = {};                         // id + "@" + side -> seconds
+let ready = false, busy = false, ctlOK = true;
+
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const rid = () => crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2) + Date.now();
+const now = () => performance.now();
+const secs = ms => (ms / 1000).toFixed(1);
+const fmtS = s => s < 0.1 ? "0.1 秒內" : s.toFixed(1) + " 秒";
+const clock = () => { const s = Math.floor((now() - T0) / 1000); return String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0"); };
+const ICON = {
+  heart: '<svg class="ic" viewBox="0 0 24 24"><path d="M19.5 12.6 12 20l-7.5-7.4A5 5 0 1 1 12 6a5 5 0 1 1 7.5 6.6z"/></svg>',
+  msg: '<svg class="ic" viewBox="0 0 24 24"><path d="M4 5h16v11H8l-4 4z"/></svg>',
+  trash: '<svg class="ic" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>',
+};
+
+async function api(method, path, user, body, optional = false) {   // optional: only the Spec Change DELETE; a missing route there is not a failure
+  const t = now(), h = {};
+  if (user) h["X-User-Id"] = user;
+  if (body !== undefined) h["Content-Type"] = "application/json";
+  let status = 0, json = null;
+  try {
+    const r = await fetch("/api" + path, { method, headers: h, body: body === undefined ? undefined : JSON.stringify(body) });
+    status = r.status; try { json = await r.json(); } catch (e) {}
+  } catch (e) { status = 0; }
+  const ms = now() - t, ok = status > 0 && (status < 500 || (optional && status === 501)) && status !== 502;
+  calls.push({ t, ok, ms });
+  if (!ok) noteFailure(method, path, status);
+  return { status, json, ms, ok };
+}
+const NOT_IMPL = st => st === 404 || st === 405 || st === 501;   // Spec Change only: route missing = not implemented (grey). Every other step is required, so a missing route there is a red failure
+const timeline = (u, limit = 30, cursor) => api("GET", `/users/${u}/timeline?limit=${limit}` + (cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""), u);
+const newPost = async (u, text) => { const r = await api("POST", `/users/${u}/posts`, u, { request_id: rid(), text }); if (r.status === 201) acked.add(r.json.post_id); return r; };
+
+/* ---------- timeline (events) ---------- */
+let lastFail = 0, failCount = 0;
+function event(kind, title, detail) {
+  const box = document.getElementById("events"), d = document.createElement("div");
+  d.className = `ev ${kind} fresh`;
+  d.innerHTML = `<div class="t"><b>${esc(title)}</b><time>${clock()}</time></div>` + (detail ? `<div class="d">${esc(detail)}</div>` : "");
+  box.prepend(d);
+}
+function noteFailure(method, path, status) {
+  failCount++;
+  if (now() - lastFail > 2000) {
+    lastFail = now();
+    setTimeout(() => { event("bad", `請求失敗 ×${failCount}`, `例如 ${method} ${path.split("?")[0]} → ${status || "連線失敗"}`); failCount = 0; }, 1500);
+  }
+}
+
+/* ---------- status bar ---------- */
+function renderBar() {
+  document.getElementById("clock").textContent = clock();
+  const t = now(), recent = calls.filter(c => t - c.t < 10000);
+  const pill = document.getElementById("pill");
+  if (!recent.length) { pill.className = "pill idle"; pill.textContent = ready ? "閒置" : "準備中"; document.getElementById("rate").textContent = "–"; }
+  else {
+    const rate = recent.filter(c => c.ok).length / recent.length;
+    document.getElementById("rate").textContent = (rate * 100).toFixed(rate === 1 ? 0 : 1) + "%";
+    pill.className = "pill " + (rate >= 0.99 ? "ok" : rate >= 0.5 ? "warn" : "bad");
+    pill.textContent = rate >= 0.99 ? "系統正常" : rate >= 0.5 ? "部分請求失敗" : "無法服務";
+    const ms = recent.filter(c => c.ok).map(c => c.ms).sort((x, y) => x - y);
+    document.getElementById("p50").textContent = ms.length ? Math.round(ms[Math.floor(ms.length / 2)]) + " ms" : "–";
+  }
+  const pts = [], bad = [];
+  for (let i = 59; i >= 0; i--) {
+    const b = calls.filter(c => t - c.t >= i * 1000 && t - c.t < (i + 1) * 1000);
+    const x = (59 - i) * 3, y = b.length ? 3 + 24 * (1 - b.filter(c => c.ok).length / b.length) : 27 - 0;
+    pts.push(`${x},${b.length ? y.toFixed(1) : 3}`);
+    if (b.length && b.some(c => !c.ok)) bad.push(`<circle cx="${x}" cy="${y.toFixed(1)}" r="2.5" fill="#c0362c"/>`);
+  }
+  document.getElementById("spark").innerHTML = `<line x1="0" y1="3" x2="180" y2="3" stroke="#e5e7eb"/><polyline fill="none" stroke="#0f7b55" stroke-width="1.8" points="${pts.join(" ")}"/>` + bad.join("");
+}
+let lastRunning = null;
+async function pollContainers() {
+  try {
+    const r = await fetch("/ctl/status"); const j = await r.json();
+    if (!r.ok) throw new Error(j.error);
+    const n = j.running.length, m = j.exited.length;
+    document.getElementById("dots").innerHTML = "<i></i>".repeat(n) + '<i class="down"></i>'.repeat(m);
+    document.getElementById("appsLabel").textContent = `app 容器 ${n}/${n + m}`;
+    if (lastRunning !== null && n > lastRunning) event("ok", "app 容器重新啟動", `運作中的 app 容器回到 ${n} 個`);
+    lastRunning = n; ctlOK = true;
+  } catch (e) {
+    ctlOK = false;
+    document.getElementById("dots").innerHTML = ""; document.getElementById("appsLabel").textContent = "app 容器（無法讀取 docker）";
+  }
+}
+
+/* ---------- accounts ---------- */
+const AV = (name, cls = "") => `<div class="av ${cls} ${name === U.a ? "c0" : name === U.b ? "c1" : name === U.c ? "c2" : "cx"}">${esc(name[0].toUpperCase())}</div>`;
+function buildAccount(side) {
+  const me = NAMES[side], other = NAMES[1 - side];
+  document.getElementById("acct" + side).innerHTML = `
+    <header>${AV(me)}<div class="who"><b>${esc(me.split("_")[0])}</b><small>${esc(me)}　追蹤 ${esc(other.split("_")[0])}</small></div><div class="count" id="count${side}"></div></header>
+    <form class="composer" id="comp${side}" onsubmit="manualPost(${side}); return false;">
+      <input id="in${side}" placeholder="${side === 0 ? "步驟 1：在這裡輸入一句話" : "想說什麼？"}" autocomplete="off">
+      <button class="primary" type="submit">發文</button>
+    </form>
+    <div class="feed" id="feed${side}"><div class="empty">建立帳號中…</div></div>`;
+  document.getElementById("feed" + side).addEventListener("click", e => feedClick(side, e));
+  document.getElementById("feed" + side).addEventListener("keydown", e => { if (e.key === "Enter" && e.target.matches(".rbox input")) { e.preventDefault(); sendReply(side, e.target.dataset.pid); } });
+}
+const known = [new Set(), new Set()];
+const replyOpen = [null, null];
+const lastItems = [[], []];
+async function feedClick(side, e) {
+  const b = e.target.closest("button[data-act]"); if (!b) return;
+  const pid = b.dataset.pid, me = NAMES[side], who = me.split("_")[0];
+  if (b.dataset.act === "like") {
+    const un = b.dataset.liked === "1";
+    const r = await api(un ? "DELETE" : "PUT", `/posts/${pid}/likes/${me}`, me);
+    if (r.status === 204) event("info", `${who} ${un ? "收回讚" : "按讚"}`, pid); else event("bad", `${who} 按讚失敗`, `回應 ${r.status || "連線失敗"}`);
+    pollFeeds();
+  } else if (b.dataset.act === "reply") {
+    replyOpen[side] = replyOpen[side] === pid ? null : pid;
+    renderFeed(side, lastItems[side]);
+    const input = document.querySelector(`#feed${side} .rbox input`); if (input) input.focus();
+  } else if (b.dataset.act === "send") sendReply(side, pid);
+  else if (b.dataset.act === "del") {
+    const other = NAMES[1 - side], t = now();
+    const r = await api("DELETE", `/posts/${pid}`, me, undefined, true);
+    if (NOT_IMPL(r.status)) { event("skip", "此版本沒有實作刪除", "Spec Change 為選做，略過"); return; }
+    if (r.status !== 204) { event("bad", `${who} 刪除失敗`, `回應 ${r.status || "連線失敗"}`); return; }
+    deleted.add(pid); pollFeeds();
+    const s = await waitVisible(other, [pid], 10000, true);
+    event(s !== null && s <= LIMIT_FRESH ? "ok" : "warn", `${who} 刪除貼文`, `${other.split("_")[0]} ${s === null ? "10 秒內仍看得到" : (s < 0.1 ? "0.1 秒內" : s.toFixed(1) + " 秒後") + "看不到"}`);
+  }
+}
+async function sendReply(side, pid) {
+  const input = document.querySelector(`#feed${side} .rbox input`), text = input ? input.value.trim() : "";
+  if (!text) { if (input) input.focus(); return; }
+  const me = NAMES[side], t = now();
+  input.value = ""; replyOpen[side] = null;
+  const r = await api("POST", `/posts/${pid}/replies`, me, { request_id: rid(), text, parent_reply_id: null });
+  if (r.status === 201) { sentAt[r.json.reply_id] = { t, side }; event("info", `${me.split("_")[0]} 留言`, text); }
+  else event("bad", `${me.split("_")[0]} 留言失敗`, `回應 ${r.status || "連線失敗"}`);
+  pollFeeds();
+}
+function renderFeed(side, items) {
+  lastItems[side] = items;
+  const box = document.getElementById("feed" + side), key = JSON.stringify(items) + JSON.stringify(arrival);
+  if (box.dataset.key === key && box.dataset.open === String(replyOpen[side])) return;
+  if (box.contains(document.activeElement) && document.activeElement.matches(".rbox input") && document.activeElement.value) return;   // do not wipe a reply being typed
+  box.dataset.open = String(replyOpen[side]);
+  box.dataset.key = key;
+  document.getElementById("count" + side).textContent = `${items.filter(x => x.type === "post").length} 篇貼文`;
+  if (!items.length) { box.innerHTML = '<div class="empty">還沒有內容</div>'; return; }
+  // group replies under their post (oldest first), as a social app would; a reply whose post is not on this page stands alone
+  const posts = new Set(items.filter(x => x.type === "post").map(x => x.post_id)), under = {};
+  for (const x of items) if (x.type === "reply" && posts.has(x.post_id)) (under[x.post_id] = under[x.post_id] || []).unshift(x);
+  const one = (x, reply) => {
+    const id = reply ? x.reply_id : x.post_id, isNew = !known[side].has(id) && known[side].size > 0;
+    known[side].add(id);
+    const a = arrival[id + "@" + side];
+    const badge = a === undefined ? "" : a.self ? `<span class="tag ok">立即可見</span>` : `<span class="tag ${a.s <= LIMIT_FRESH ? "ok" : "warn"}">${a.s < 0.1 ? "0.1 秒內出現" : a.s.toFixed(1) + " 秒後出現"}</span>`;
+    if (!reply)
+      return `<div class="item${isNew ? " new" : ""}">${AV(x.author, "sm")}<div class="body"><div class="top"><b>${esc(x.author.split("_")[0])}</b><small>#${x.author_seq}</small>${badge}</div>
+        <div class="text">${esc(x.text)}</div><div class="meta"><button class="like${x.liked_by_me ? " liked" : ""}" data-act="like" data-pid="${x.post_id}" data-liked="${x.liked_by_me ? 1 : 0}" title="${x.liked_by_me ? "收回讚" : "按讚"}">${ICON.heart}${x.like_count}</button><button data-act="reply" data-pid="${x.post_id}" title="留言">${ICON.msg}${x.reply_count}</button>${x.author === NAMES[side] ? `<button class="del" data-act="del" data-pid="${x.post_id}" title="刪除（Spec Change）">${ICON.trash}刪除</button>` : ""}</div>
+        ${replyOpen[side] === x.post_id ? `<div class="rbox"><input data-pid="${x.post_id}" placeholder="以 ${esc(NAMES[side].split("_")[0])} 的身分留言" autocomplete="off"><button class="primary" data-act="send" data-pid="${x.post_id}">送出</button></div>` : ""}</div></div>`;
+    return `<div class="item reply${isNew ? " new" : ""}">${AV(x.author, "sm")}<div class="body"><div class="top"><b>${esc(x.author.split("_")[0])}</b>${posts.has(x.post_id) ? "" : `<small>回覆一則較早的貼文</small>`}${badge}</div>
+      <div class="text">${esc(x.text)}</div></div></div>`;
+  };
+  box.innerHTML = items.map(x => x.type === "post" ? one(x, false) + (under[x.post_id] || []).map(r => one(r, true)).join("")
+                                                   : posts.has(x.post_id) ? "" : one(x, true)).join("");
+}
+async function pollFeeds() {
+  for (const side of [0, 1]) {
+    const r = await timeline(NAMES[side]);
+    if (r.status !== 200) continue;
+    const ids = r.json.items.map(x => x.type === "post" ? x.post_id : x.reply_id);
+    for (const id of ids) if (sentAt[id] && sentAt[id].side !== side && arrival[id + "@" + side] === undefined) arrival[id + "@" + side] = { s: (now() - sentAt[id].t) / 1000 };
+    renderFeed(side, r.json.items);
+  }
+}
+async function waitVisible(u, ids, timeoutMs, gone = false) {
+  const t = now();
+  while (now() - t < timeoutMs) {
+    const r = await timeline(u, 50);
+    if (r.status === 200) {
+      const have = new Set(r.json.items.map(x => x.type === "post" ? x.post_id : x.reply_id));
+      if (ids.every(id => gone ? !have.has(id) : have.has(id))) return (now() - t) / 1000;
+    }
+    await sleep(80);
+  }
+  return null;
+}
+
+/* ---------- steps ---------- */
+const STEPS = [
+  { g: "G2(a) G4", title: "發文", desc: "在 alice 輸入一句話送出：自己立刻看到，bob 幾秒內看到", run: () => { document.getElementById("in0").focus(); hint(true); } },
+  { g: "G1", title: "20 人同時按讚", desc: "20 人同時按讚，同一則回覆重送 5 次：讚數 20、回覆只多 1", run: stepLikes },
+  { g: "G4", title: "快速連發 10 則", desc: "bob 連發 10 則，alice 每頁 4 則翻頁讀：不漏、不重複、順序對", run: stepBurst },
+  { g: "G2(b) G3", title: "回覆時一直讀", desc: "bob 連續回覆，carol 同時讀 30 次：回覆不先於貼文、看過的不消失", run: stepRace },
+  { g: "容錯 G5", title: "kill 一個 app 容器", desc: "kill 後繼續發文：服務不中斷，之前確認的貼文全都還在", run: stepKill },
+  { g: "選做", opt: true, title: "刪除貼文", desc: "Spec Change：作者立刻看不到，其他人 3 秒內看不到，重送也回 204", run: stepDelete },
+];
+function buildSteps() {
+  document.getElementById("steps").innerHTML = STEPS.map((s, i) => `
+    <button class="step idle" id="step${i}" onclick="runStep(${i})">
+      <div class="head"><span class="num">${i + 1}</span><span class="g${s.opt ? " opt" : ""}">${s.g}</span></div>
+      <div class="title">${s.title}</div><div class="desc">${s.desc}</div>
+      <div class="res"><span class="st">未執行</span><span class="d"></span></div>
+    </button>`).join("");
+}
+function setStep(i, state, st, detail = "") {
+  const el = document.getElementById("step" + i);
+  el.className = "step " + state;
+  el.querySelector(".res").innerHTML = `<span class="st">${esc(st)}</span><span class="d">${esc(detail)}</span>`;
+}
+function hint(on) { document.getElementById("comp0").classList.toggle("hint", on); }
+async function runStep(i) {
+  if (!ready) return;
+  if (i === 0) return STEPS[0].run();
+  if (busy) return;
+  busy = true; setStep(i, "run", "執行中…");
+  try { await STEPS[i].run(i); }
+  catch (e) { setStep(i, "fail", "錯誤", String(e).slice(0, 120)); event("bad", `步驟 ${i + 1} 發生錯誤`, String(e).slice(0, 120)); }
+  busy = false;
+}
+const verdict = (i, ok, title, detail) => { setStep(i, ok ? "pass" : "fail", ok ? "通過" : "未通過", detail); event(ok ? "ok" : "bad", `${i + 1}. ${title}`, detail); };
+
+async function manualPost(side) {
+  const input = document.getElementById("in" + side), text = input.value.trim();
+  if (!text) { input.focus(); return; }
+  input.value = "";
+  const me = NAMES[side], other = NAMES[1 - side], t = now();
+  const r = await newPost(me, text);
+  if (r.status !== 201) { event("bad", `${me.split("_")[0]} 發文失敗`, `回應 ${r.status || "連線失敗"}`); if (side === 0) setStep(0, "fail", "未通過", `發文回應 ${r.status || "連線失敗"}`); return; }
+  const id = r.json.post_id; sentAt[id] = { t, side };
+  const own = await timeline(me, 50);
+  const selfSeen = own.status === 200 && own.json.items.some(x => x.post_id === id && x.type === "post");
+  if (selfSeen) arrival[id + "@" + side] = { self: true };
+  const s = await waitVisible(other, [id], 10000);
+  if (s !== null && arrival[id + "@" + (1 - side)] === undefined) arrival[id + "@" + (1 - side)] = { s: (now() - t) / 1000 };
+  const sOther = arrival[id + "@" + (1 - side)] ? arrival[id + "@" + (1 - side)].s : null;
+  const ok = selfSeen && sOther !== null && sOther <= LIMIT_FRESH;
+  const detail = `自己${selfSeen ? "立刻看到" : "沒有立刻看到"}；${other.split("_")[0]} ${sOther === null ? "10 秒內沒看到" : (sOther < 0.1 ? "0.1 秒內看到" : sOther.toFixed(1) + " 秒後看到")}`;
+  if (side === 0) { hint(false); verdict(0, ok, "發文", detail); }
+  else event(ok ? "ok" : "warn", `${me.split("_")[0]} 發文`, detail);
+}
+
+async function stepLikes(i) {
+  const p = await newPost(U.a, "按讚與重送測試");
+  if (p.status !== 201) return verdict(i, false, "20 人同時按讚", `建立貼文失敗（${p.status}）`);
+  const pid = p.json.post_id;
+  const likes = await Promise.all(U.fans.map(f => api("PUT", `/posts/${pid}/likes/${f}`, f)));
+  const req = rid();
+  const reps = await Promise.all(Array.from({ length: 5 }, () => api("POST", `/posts/${pid}/replies`, U.b, { request_id: req, text: "重送同一則回覆", parent_reply_id: null })));
+  const replyIds = new Set(reps.filter(r => r.status === 201).map(r => r.json.reply_id));
+  let page = null; const t = now();
+  while (now() - t < LIMIT_FRESH * 1000) {
+    const r = await api("GET", `/posts/${pid}`, U.a);
+    if (r.status === 200) { page = r.json; if (page.like_count === 20 && page.reply_count === 1) break; }
+    await sleep(100);
+  }
+  const likeOK = likes.every(r => r.status === 204), repOK = reps.every(r => r.status === 201) && replyIds.size === 1;
+  const ok = likeOK && repOK && page && page.like_count === 20 && page.reply_count === 1 && page.replies.length === 1;
+  const detail = page ? `讚數 ${page.like_count}/20；重送 5 次，回覆數 ${page.reply_count}（應為 1）` + (replyIds.size > 1 ? `，產生了 ${replyIds.size} 個不同的 reply_id` : "") + (likeOK ? "" : `；按讚有 ${likes.filter(r => r.status !== 204).length} 次失敗`)
+                    : "讀不到貼文";
+  verdict(i, ok, "20 人同時按讚", detail);
+}
+
+async function stepBurst(i) {
+  const ids = [];
+  for (let k = 1; k <= 10; k++) {
+    const r = await newPost(U.b, `連發 ${k}/10`);
+    if (r.status !== 201) return verdict(i, false, "快速連發 10 則", `第 ${k} 則發文失敗（${r.status}）`);
+    ids.push(r.json.post_id); sentAt[r.json.post_id] = { t: now(), side: 1 };
+  }
+  const want = ids.slice().reverse(), t = now(); let last = "";
+  while (now() - t < LIMIT_FRESH * 1000 + 2000) {
+    const seen = []; let cur = null;
+    for (let pg = 0; pg < 8; pg++) {
+      const r = await timeline(U.a, 4, cur);
+      if (r.status !== 200) break;
+      for (const x of r.json.items) if (x.type === "post" && ids.includes(x.post_id)) seen.push(x.post_id);
+      cur = r.json.next_cursor; if (!cur || seen.length >= 10 && !r.json.items.length) break;
+      if (want.every(id => seen.includes(id))) break;
+    }
+    const dup = seen.length - new Set(seen).size, missing = want.filter(id => !seen.includes(id)).length;
+    const ordered = JSON.stringify([...new Set(seen)].filter(id => ids.includes(id))) === JSON.stringify(want.filter(id => seen.includes(id)));
+    last = `翻頁讀到 ${new Set(seen).size}/10 則，重複 ${dup}、遺漏 ${missing}、順序${ordered ? "正確" : "錯誤"}`;
+    if (!dup && !missing && ordered) return verdict(i, true, "快速連發 10 則", `${last}（${secs(now() - t)} 秒內）`);
+    if (dup || !ordered) break;
+    await sleep(150);
+  }
+  verdict(i, false, "快速連發 10 則", last);
+}
+
+async function stepRace(i) {
+  const p = await newPost(U.a, "回覆競速測試");
+  if (p.status !== 201) return verdict(i, false, "回覆時一直讀", `建立貼文失敗（${p.status}）`);
+  const pid = p.json.post_id, mine = new Set([pid]), firstSeen = new Set();
+  let g3 = 0, g2b = 0, reads = 0, readErr = 0; const ex = [];
+  const writer = (async () => {
+    let parent = null;
+    for (let k = 1; k <= 5; k++) {
+      const r = await api("POST", `/posts/${pid}/replies`, U.b, { request_id: rid(), text: `回覆 ${k}`, parent_reply_id: parent });
+      if (r.status === 201) { mine.add(r.json.reply_id); sentAt[r.json.reply_id] = { t: now(), side: 1 }; if (k % 2) parent = r.json.reply_id; }
+    }
+  })();
+  const reader = (async () => {
+    for (let k = 0; k < 30; k++) {
+      const r = await timeline(U.c, 50);
+      if (r.status !== 200) { readErr++; continue; }
+      reads++;
+      const items = r.json.items, have = new Set(items.map(x => x.type === "post" ? x.post_id : x.reply_id));
+      if (items.some(x => x.type === "reply" && x.post_id === pid) && !items.some(x => x.type === "post" && x.post_id === pid)) { g3++; ex.push("讀到回覆卻沒有貼文"); }
+      for (const id of firstSeen) if (!have.has(id)) { g2b++; ex.push(`${id} 看過後消失`); }
+      for (const id of have) if (mine.has(id)) firstSeen.add(id);
+      await sleep(30);
+    }
+  })();
+  await Promise.all([writer, reader]);
+  const all = [...mine], s = await waitVisible(U.c, all, LIMIT_FRESH * 1000);
+  const ok = !g3 && !g2b && !readErr && s !== null && mine.size === 6;
+  verdict(i, ok, "回覆時一直讀", `carol 讀了 ${reads} 次：回覆先於貼文 ${g3} 次、看過的消失 ${g2b} 次` + (readErr ? `、讀取失敗 ${readErr} 次` : "") + (s === null ? "；3 秒內沒看到全部回覆" : `；全部 ${mine.size - 1} 則回覆都看到`));
+}
+
+async function stepKill(i) {
+  const before = [...acked].filter(id => !deleted.has(id));
+  let killed = null;
+  try {
+    const r = await fetch("/ctl/kill", { method: "POST" }), j = await r.json();
+    if (!r.ok) throw new Error(j.error);
+    killed = j.killed; event("warn", "kill app 容器", `${killed}（${j.restart_in} 秒後重新啟動）`);
+  } catch (e) {
+    event("warn", "無法自動 kill", `${e.message}；請在終端機 docker kill 一個 app 容器`);
+    setStep(i, "run", "請手動 kill", "在終端機 docker kill 一個 app 容器，10 秒內完成");
+    await sleep(10000);
+  }
+  setStep(i, "run", "持續發文中…", "每 0.8 秒發一則，共 10 則");
+  let ok = 0;
+  for (let k = 1; k <= 10; k++) {
+    const r = await newPost(U.a, `kill 之後的第 ${k} 則`);
+    if (r.status === 201) ok++;
+    await sleep(800);
+  }
+  setStep(i, "run", "核對中…", `確認之前的 ${before.length} 篇貼文`);
+  const lost = [];
+  for (const id of before) { const r = await api("GET", `/posts/${id}`, U.a); if (r.status === 404) lost.push(id); }
+  const pass = !lost.length && ok >= 8;
+  verdict(i, pass, "kill 一個 app 容器", `${killed ? killed + "；" : ""}kill 後發文 ${ok}/10 成功；之前確認的 ${before.length} 篇` + (lost.length ? `遺失 ${lost.length} 篇（例如 ${lost[0]}）` : "全部還在"));
+}
+
+async function stepDelete(i) {
+  const p = await newPost(U.a, "這則會被刪除");
+  if (p.status !== 201) return verdict(i, false, "刪除貼文", `建立貼文失敗（${p.status}）`);
+  const pid = p.json.post_id;
+  const rp = await api("POST", `/posts/${pid}/replies`, U.b, { request_id: rid(), text: "這則回覆也會一起消失", parent_reply_id: null });
+  const rep = rp.status === 201 ? rp.json.reply_id : null;
+  await waitVisible(U.b, [pid], LIMIT_FRESH * 1000);
+  const d = await api("DELETE", `/posts/${pid}`, U.a, undefined, true);
+  if (NOT_IMPL(d.status)) { setStep(i, "na", "此版本沒有實作", "Spec Change 為選做，不影響其他步驟"); event("skip", "6. 刪除貼文：此版本沒有實作", "Spec Change 為選做，略過"); return; }
+  deleted.add(pid);
+  const g = await api("GET", `/posts/${pid}`, U.a);
+  const ids = rep ? [pid, rep] : [pid];
+  const sb = await waitVisible(U.b, ids, LIMIT_FRESH * 1000, true), sc = await waitVisible(U.c, ids, LIMIT_FRESH * 1000, true);
+  const again = await api("DELETE", `/posts/${pid}`, U.a);
+  const ok = d.status === 204 && g.status === 404 && sb !== null && sc !== null && again.status === 204;
+  verdict(i, ok, "刪除貼文", `DELETE ${d.status}；作者再讀 ${g.status}；bob ${sb === null ? "3 秒內仍看得到" : fmtS(sb) + "後消失"}、carol ${sc === null ? "3 秒內仍看得到" : fmtS(sc) + "後消失"}；重送 ${again.status}`);
+}
+
+/* ---------- start ---------- */
+async function setup() {
+  buildAccount(0); buildAccount(1); buildSteps();
+  event("info", "建立帳號", `${U.a}、${U.b}、${U.c} 與 20 位按讚者`);
+  const r = await api("POST", "/admin/users:bulk", null, { user_ids: [U.a, U.b, U.c, ...U.fans] });
+  if (r.status !== 200) {
+    event("bad", "建立帳號失敗", r.status === 403 ? "ADMIN_TOKEN 不對：啟動 demo_server.py 時的 ADMIN_TOKEN 要和系統相同" : `回應 ${r.status || "連線失敗：系統有在 8080 運作嗎？"}`);
+    for (const s of [0, 1]) document.getElementById("feed" + s).innerHTML = '<div class="empty">無法建立帳號，請看右邊的時間軸</div>';
+    return;
+  }
+  await Promise.all([[U.a, U.b], [U.b, U.a], [U.c, U.a], [U.c, U.b]].map(([f, v]) => api("PUT", `/users/${f}/following/${v}`, f)));
+  event("ok", "帳號就緒", "alice ⇄ bob 互相追蹤，carol 追蹤兩人");
+  ready = true; hint(true);
+  (async function loop() { while (true) { await pollFeeds(); await sleep(500); } })();
+}
+setInterval(renderBar, 500); setInterval(pollContainers, 2000); pollContainers(); renderBar();
+setup();
+</script>
+</body>
+</html>

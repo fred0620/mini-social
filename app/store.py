@@ -258,7 +258,10 @@ async def timeline(u, limit, cursor):
     async def fetch(n, srcs):
         pipe = clients[n].pipeline(transaction=False)
         for s in srcs:
-            pipe.zrevrangebyscore(f"u:{s}:authored", hi, "-inf", start=0, num=limit + 1, withscores=True)
+            # limit + 2: the range is inclusive of the cursor's score, so the cursor item itself may come back and
+            # be filtered out (at most one per source: ts is strictly increasing per author, C3); the extra one
+            # tells whether there is a next page. (limit + 1 lost that signal: pages stopped after the 2nd.)
+            pipe.zrevrangebyscore(f"u:{s}:authored", hi, "-inf", start=0, num=limit + 2, withscores=True)
         return await pipe.execute()
 
     cands = []

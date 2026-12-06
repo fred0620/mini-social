@@ -20,27 +20,44 @@ services:
     restart: unless-stopped
     environment:
       ADMIN_TOKEN: ${ADMIN_TOKEN}
+      DATA_NODES: data-1,data-2,data-3          # D4: ring membership comes from config, never from "who is alive"
+    depends_on:
+      data-1: { condition: service_healthy }
+      data-2: { condition: service_healthy }
+      data-3: { condition: service_healthy }
     labels: { role: app }
     deploy: { resources: { limits: { cpus: "1.0", memory: 256M } } }
 
-  # TODO: replace these placeholders with your own data nodes (3 or more, role=data).
+  # Data layer (DESIGN.md D1-D3): 3 Redis nodes, each owns part of the key space (consistent hashing in the app).
+  # No replicas, no failover: a killed node is restarted with the same named volume and replays its AOF.
+  #   --appendonly yes --appendfsync always : every acknowledged write is on disk before Redis replies (G5)
+  #   --save ""                             : no RDB snapshots (AOF is the durable copy; avoids extra forks)
+  #   --maxmemory 450mb (64% of 700M)       : stay below the container limit (no OOM kill) and leave room for AOF rewrite
+  #   --maxmemory-policy noeviction         : when full, refuse writes instead of silently deleting data
   data-1:
     image: redis:7-alpine
+    command: &redis_cmd ["redis-server", "--appendonly", "yes", "--appendfsync", "always", "--save", "",
+                         "--maxmemory", "450mb", "--maxmemory-policy", "noeviction"]
     restart: unless-stopped
     volumes: ["d1:/data"]
+    healthcheck: &redis_health { test: ["CMD", "redis-cli", "ping"], interval: 2s, timeout: 2s, retries: 15 }
     labels: { role: data }
-    deploy: { resources: { limits: { cpus: "0.5", memory: 256M } } }
+    deploy: &redis_limits { resources: { limits: { cpus: "0.6", memory: 700M } } }
   data-2:
     image: redis:7-alpine
+    command: *redis_cmd
     restart: unless-stopped
     volumes: ["d2:/data"]
+    healthcheck: *redis_health
     labels: { role: data }
-    deploy: { resources: { limits: { cpus: "0.5", memory: 256M } } }
+    deploy: *redis_limits
   data-3:
     image: redis:7-alpine
+    command: *redis_cmd
     restart: unless-stopped
     volumes: ["d3:/data"]
+    healthcheck: *redis_health
     labels: { role: data }
-    deploy: { resources: { limits: { cpus: "0.5", memory: 256M } } }
+    deploy: *redis_limits
 
 volumes: { d1: {}, d2: {}, d3: {} }

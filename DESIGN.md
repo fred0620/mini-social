@@ -1,200 +1,354 @@
-# Design notes (working log)
+# Mini Social — 設計文件
 
-The graded design report is `docs/design.json` (fixed format) plus a 1-2 page `docs/design.pdf` (architecture diagram and data flow).
-Check the JSON at any time with:  python tools/check_design.py .
+> 版本：v1（12/10 pre-check 版）。本文件是設計決策與證據的完整紀錄，`docs/design.json`、`docs/design.pdf`、`docs/ai_log.md` 與 Demo 投影片都由此整理。
+> 報告格式檢查：`python tools/check_design.py .`
 
-This file is the working log of design decisions and known risks; it feeds `docs/design.json`, `docs/ai_log.md` and the Demo.
+## 目錄
+1. 系統總覽與資料流
+2. 前提（已對照作業說明確認）
+3. 設計決策（依 design.json 六類主題）
+4. 資料模型
+5. Guarantee 如何成立
+6. 容錯範圍（fault_scope）
+7. 資源配置
+8. 驗證與證據（測試、fix_commit）
+9. Spec Change（`DELETE /posts/{p}`，未實作）
+10. 已知風險
+11. 待討論與待辦
 
 ---
 
-## 前提（已對照作業說明確認）
+## 1. 系統總覽與資料流
+
+```
+            client（grader / perf / demo）
+                        │ :8080
+                 ┌──────▼──────┐
+                 │ entry nginx │  role=other（entry=true），輪流分配給 app，每 2 秒重新解析 app
+                 └──────┬──────┘
+           ┌────────────┼────────────┐
+      ┌────▼───┐   ┌────▼───┐   ┌────▼───┐
+      │ app-1  │   │ app-2  │   │ app-3  │   role=app，無狀態（FastAPI）
+      └────┬───┘   └────┬───┘   └────┬───┘   每台都算同一個一致性雜湊環，直接連到負責的 Redis
+           └────────────┼────────────┘
+       ┌────────────────┼────────────────┐
+  ┌────▼────┐      ┌────▼────┐      ┌────▼────┐
+  │ data-1  │      │ data-2  │      │ data-3  │  role=data，Redis 7，各自負責約 1/3 的 key
+  │ AOF     │      │ AOF     │      │ AOF     │  appendfsync always，named volume
+  └─────────┘      └─────────┘      └─────────┘
+```
+
+**三條主要資料流**
+
+| 操作 | 經過的元件 |
+|---|---|
+| 發文 `POST /users/{u}/posts` | entry → 任一 app → **u 所在的 Redis**（一段 Lua：檢查 request_id、配發 seq/ts、寫貼文、加入 u 的 authored）→ 201 |
+| 讀 timeline `GET /users/{u}/timeline` | entry → 任一 app → u 所在的 Redis（讀 following）→ **每位來源使用者所在的 Redis**（讀各自最新項目，依節點批次並行）→ 合併排序取一頁 → 各貼文作者所在的 Redis（補內容、讚數、回覆數）→ 200 |
+| 按讚 `PUT /posts/{p}/likes/{u}` | entry → 任一 app → u 所在的 Redis（確認使用者存在）→ **貼文作者所在的 Redis**（一段 Lua：確認貼文存在、`SADD`）→ 204 |
+
+回覆 `POST /posts/{p}/replies` 跨兩台：回覆者所在的 Redis（登記）→ 貼文作者所在的 Redis（寫入）→ 回覆者所在的 Redis（收尾），見 D8。
+
+## 2. 前提（已對照作業說明確認）
 
 | 前提 | 依據 |
 |---|---|
 | 資料節點數由我們的 compose 決定（規定至少 3），我們用 3 台；grader 只調整 `--scale app=N` | 第 4 節 |
-| 故障是 `docker kill -s KILL` 後**重啟同一個容器**（同一個 named volume），或 `docker pause` 5–10 秒 | 第 5 節、G5 |
-| 一次只有一個故障，間隔 ≥ 30 秒；30 秒內須恢復 | 第 5 節 |
+| 規定允許「分區、replica，或兩者」；我們採分區，不是「單一節點存放全部資料」 | 第 4 節 |
+| 故障是 `docker kill -s KILL` 後**重啟同一個容器**（同一個 named volume），或 `docker pause` 5–10 秒；`docker kill` 不觸發 restart policy，由外部負責 `docker start` | 第 5 節、G5、12/7 demo 套件 |
+| 一次只有一個故障，間隔 ≥ 30 秒；30 秒內須恢復；各場景請求最終確認率須 ≥ 95%（含重試） | 第 5、6 節 |
 | 資源上限：app=3 時全部容器合計 6 vCPU / 4,096 MB | 第 4 節、`tools/check_repo.py` |
 | perf 每次量測前 `docker compose down -v`，資料從空開始 | `perf/README.md` |
 
-## Step 1｜資料層決策
+## 3. 設計決策
 
-### D1 資料庫：Redis
-- 考慮過：PostgreSQL、Redis + PostgreSQL 混合
-- 理由：
-  - 作業沒有跨節點 ACID 交易需求。只有「發文」（request_id 紀錄 + 貼文）與「回覆」（request_id 紀錄 + 回覆 + reply_count）需要一起成功，兩者都能放同一台 Redis、用一段 Lua 腳本完成（A：整段執行；I：單執行緒；D：AOF）。
-  - 按讚 = set（天生 idempotent、精確計數）、timeline = sorted set，資料結構直接對應。
-  - 速度快，讓瓶頸落在 app 層，scale-out（ρ ≥ 1.6）較好達成。
-  - 追蹤可跨節點：PUT/DELETE 本身 idempotent，grader 會重送，最終一致。author_seq 規格允許缺口，不需與貼文同交易。
-- 代價：沒有 rollback、預設不持久化 → 見 D3 與風險清單。
+依 `design.json` 要求的六類主題整理。每項含：考慮過的選項、選擇、取捨、驗證測試、`fix_commit`。
 
-### D2 拓樸：3 台分區，無 replica，不做自動 failover
-- 考慮過：1 主 2 從（+ Sentinel）、Redis Cluster、parity / XOR 編碼（RAID 5 概念）
-- 理由：
-  - 主從：寫入全壓在單台 primary（約 0.6 vCPU），拖累 scale-out；讀 replica 會違反 G2（讀到舊資料）；非同步複製下 failover 可能丟掉已確認的寫入（違反 G5）。
-  - parity：防的是硬碟永久損壞，但故障模型是程序被殺、volume 完好；每次寫入需跨兩台更新，引入 write hole（跨節點交易）；寫入容量降為 2 台。
-  - 分區：寫入容量約 3 倍；單台故障只影響 1/3 資料；無複製延遲問題。
-- 對照課程（W12 Bigtable）：tablet ≈ 分區、tablet server ≈ Redis 節點；Bigtable 的 master 是 control plane、不在資料路徑上；我們台數固定，連 master 都不需要。Bigtable 只有單一 row 內原子 ≈ 我們只有單台 Redis 內原子 → 需要一起成功的資料放同一台。Bigtable 能換台接手是因為資料在共享的 Colossus；我們沒有共享儲存，所以只能等原容器重啟。
+### partition（資料分區與 replica）
 
-### D3 耐久性與記憶體
-- AOF 開啟，`appendfsync always`（回 2xx 前已寫入硬碟）；若 perf 顯示太慢再評估 `everysec`（程序被殺時仍不丟，只在主機斷電時可能丟最後 1 秒）。
-- `maxmemory` 設為容器上限的 60–70%，`maxmemory-policy noeviction`（滿了拒絕寫入，絕不偷刪）。
-- 記憶體估算：最大的 perf 階段約 5.4 萬筆寫入；fan-out 後約 150 MB，分 3 台；每台 700 MB 約有 5–10 倍餘裕。跑完 perf 用 `INFO memory` 驗證。
+**D1 資料庫：Redis**
+- 選項：PostgreSQL、Redis、兩者混合
+- 選擇：Redis
+- 取捨：作業沒有跨節點 ACID 需求；需要原子的只有「發文」與「回覆」，兩者都能放在同一台 Redis 以 Lua 腳本完成（A：整段執行；I：單執行緒；D：AOF）。set／sorted set 直接對應按讚與 timeline。速度快，瓶頸會落在 app 層，有利 scale-out。代價：預設不持久化（→ D3）、Lua 出錯不會 rollback（→ 先檢查後寫入）。
 
-### D4 路由：一致性雜湊 + 虛擬節點（12/7 修訂，原為 `hash % 3`）
-- 做法：每台實體節點在環上放 128 個虛擬位置；key 歸順時針第一個位置所屬的節點（W7–9 DHT 講義 p.12–15、p.29）。
-- 雜湊函數用 MD5 或 CRC32 這類結果固定的函數，**不可用 Python 內建 `hash()`**（每個程序結果不同，3 台 app 會算出不同位置）。
-- 節點名單來自設定（環境變數 `DATA_NODES=data-1,data-2,data-3`），所有 app 讀同一份 → 同一個環（講義 p.15 的 view 一致）。不存在 Redis 裡。
-- 考慮過：`hash % N`（N 改變時約 (N−1)/N 的 key 要搬，講義 p.11）、Dynamo 固定分區（p.153 Strategy 3）。
-- 理由：評分時資料節點數不會變（grader 只調 `--scale app=N`；有獨立 volume 的資料節點無法用 `--scale` 增加），但設計需易於擴充（Spec Change、Demo 情境題）。一致性雜湊在 3→4 台時只需搬約 1/4 的 key；只有 3 台時，每台 1 個位置會極不平均（p.16），故用虛擬節點，負載差異約 1/√v ≈ 9%（p.21）。
-- 擴充方式：**停機搬移**（改名單 → 腳本搬移歸屬改變的 key → 重啟），不做線上動態搬移（搬移期間的所有權一致性屬於 datastore 層問題，講義 p.58；做錯會破壞 G2、G5）。
-- 驗證：測試產生 1 萬個 key，檢查 3→4 台移動比例約 1/4、各節點負載差異在範圍內（partition 決策引用的測試）。
+**D2 拓樸：3 台分區，無 replica，不做自動 failover**
+- 選項：1 主 2 從（+ Sentinel）、分區 + replica + Sentinel、Redis Cluster、parity／XOR（RAID 5 概念）、3 台分區
+- 選擇：3 台分區、無 replica
+- 取捨：主從使寫入壓在單台 primary、拖累 scale-out，讀 replica 會違反 G2；非同步複製在切換時可能遺失已確認寫入（G5），暫停 5–10 秒的故障又容易造成腦裂。grader 的故障是原地重啟，AOF + named volume 約 0.2 秒即可恢復且不丟資料，比 Sentinel 偵測與切換更快。parity 防的是硬碟永久損壞（不在故障模型內），且每次寫入要跨兩台更新（write hole）。代價：某台故障期間其負責的約 1/3 請求回 503。
+- 課程對照：Bigtable（W12）以 tablet 分區、master 不在資料路徑上；只有單一 row 內原子 → 我們只有單台 Redis 內原子，需要一起成功的資料放同一台。Bigtable 能換台接手是因為資料在共享的 Colossus；我們沒有共享儲存，所以等原容器重啟。
 
-### D5 故障恢復：等原容器重啟
-- 某台 Redis 被殺或暫停期間，落在該分區的請求回 503（作業允許，grader 會重試）；其餘 2/3 照常。
-- app 端：連線用服務名稱（重啟後 IP 可能改變）、短逾時、自動重連。
-- `restart: unless-stopped` 只處理我們程式自己崩潰的情況：**`docker kill` 不會觸發 restart policy**（12/7 demo 套件 `demo_server.py` 註明），被 kill 的容器由 grader／demo 負責 `docker start`。`make chaos` 照此以 `docker kill -s KILL` → `docker start` 模擬。
-- fault_scope：app_instance = true、data_node = true、host = false、az = false。
-- **環的成員只由設定名單決定，與「目前誰活著」無關。** 某台暫時連不到時不可把它的 key 改送別台（那台沒有資料，會讀到「不存在」並造成資料分裂，違反 G2、G3、G5）；一律回 503 等它恢復。講義 p.132：routing availability ≠ data durability。
+**D4 路由：一致性雜湊 + 每台 128 個虛擬節點**
+- 選項：`hash(key) mod N`、Dynamo 固定分區（講義 W7–9 p.153）、一致性雜湊 + 虛擬節點
+- 選擇：一致性雜湊 + 虛擬節點（`app/ring.py`）
+- 取捨：評分時節點數不變，但設計須易於擴充。實測 3→4 台時，取模需搬移 **75.1%** 的 key（且在舊節點間亂搬），一致性雜湊只搬 **19.7%**、且只搬到新節點。只有 3 台時每台 1 個位置會極不均（實測 12%～56%），128 個虛擬節點後負載差異 9.4%（講義 p.21 估算 1/√128 ≈ 8.8%）。雜湊用 MD5（各程序結果一致），**不可用 Python 內建 `hash()`**。節點名單來自 `DATA_NODES` 設定，所有 app 讀同一份。擴充採停機搬移，不做線上動態搬移。
+- 測試：`tests/test_ring.py::test_add_node_moves_few_keys`
+- fix_commit：`96e295c`（失敗的測試在 `d8966df`）
 
-### 資源分配草稿（之後依 perf 調整）
+**D7 分區鍵以使用者為中心，ID 自帶分區資訊**
+- 選項：貼文以 `hash(post_id)` 分散；貼文跟著作者
+- 選擇：使用者的資料以使用者 id 分區；貼文及其讚、回覆以**作者** id 分區
+- 取捨：發文在作者那台一段 Lua 完成；讀取時合併時，某位作者的 authored 與其貼文內容同台；貼文頁只問一台。代價是同一作者的貼文集中在一台，但熱點屬「單篇熱門貼文」層級，分區解決不了（講義 p.135），20–25 位 celebrity 隨機分布，整體大致平均。
+- ID 格式：`post_id = p{seq}.{author}`（例 `p7.u_alice`）、`reply_id = r{seq}.{replier}`（例 `r3.u_bob`）。拿到 post_id 就算得出所在節點；ID 只含邏輯資訊，節點數改變時不需改。回覆一律在其貼文內查找（`parent_reply_id` 隨路徑的貼文；timeline 成員帶著 post_id），所以 reply_id 不必帶貼文。
+
+### counter（計數與冪等）
+
+**D6 讚 = set 成員關係；取消 = 從 set 移除**
+- 選項：狀態欄位（軟刪除）+ 計數器、tombstone、set 成員關係
+- 選擇：set；`like_count = SCARD`、`liked_by_me = SISMEMBER`；回覆數 = 回覆列表長度 `LLEN`
+- 取捨：計數與名單是同一份資料，不可能不一致、不可能為負、重複按讚天生不增加。tombstone 是為了多份 replica 對帳時「刪除被復活」，我們每個 key 只有一台負責，不需要（貼文刪除另需 tombstone，見第 9 節）。對照：學習目標 2「CRDT 與 counter 的取捨」、W12 Bigtable 的刪除標記。
+- 測試：public suite G1（20 人同時按讚、60 則回覆、16 個並行重複 request_id）全數通過；自己的 G1 checker 待補。
+- fix_commit：待補
+
+**D9 冪等：request_id 紀錄與寫入在同一段 Lua（`CREATE_POST`）**
+- 選項：Python 先查後寫（兩次往返）；Lua 原子檢查並寫入
+- 選擇：Lua；指紋 = 操作種類 + 目標 + 內容，同 request_id 指紋不同 → 409（跨端點重用也會 409）
+- 取捨：先查後寫在兩個重複請求同時抵達時會都查到「沒處理過」而建立兩篇；Lua 腳本執行中不會被插隊。紀錄寫在腳本**最後**：中途出錯時紀錄不存在，重送會從頭做，不會回傳一篇不存在的貼文。
+- 程式：`app/store.py` `CREATE_POST`（投影片第 2 頁素材，G1）
+
+### ordering（排序與因果）
+
+**D10 排序鍵 = (ts, 成員)；ts 與 seq 一起配發、對同作者嚴格遞增**
+- 選項：各 app 自己取時間；Redis 端配發 ts
+- 選擇：在作者所在 Redis 的同一段 Lua 中配發 seq 與 ts，`ts = max(現在, 上次 + 1 ms)`（`_ALLOC`）
+- 取捨：保證同作者「seq 大則 ts 大」，timeline 依 ts 排序與 author_seq 不會矛盾（G4(c)、約束 C3）。跨作者依伺服器時間，規格允許 1 秒誤差。
+
+**D11 翻頁用 cursor =（ts, 成員），不用 offset**
+- 選項：offset（第幾筆）；keyset cursor
+- 選擇：cursor 為上一頁最後一筆的（ts, 成員），base64 編碼；無效 cursor → 400
+- 取捨：新項目從最上方插入時，offset 會讓後面的頁數重複或遺漏；cursor 只往「更舊」的方向取，不受新項目影響（G4(d)）。
+- 測試：`tests/run.py::check_pagination`
+- fix_commit：`76f69ec`（失敗的測試在 `e37537e`）。bug：每個來源只取 `limit + 1` 筆，但範圍查詢包含 cursor 本身，第 2 頁起少了判斷「還有下一頁」的那一筆；改為 `limit + 2`。此為 `ai_log.md` 案例 1。
+
+**D12 因果（G3）：內容先、索引後**
+- 回覆先寫入貼文底下（D8 第 2 步），再加入回覆者的 authored（第 3 步），全部完成才回 201。任何讀取看到回覆時，它一定已在貼文頁中。父回覆必須已存在於同一貼文才能回覆，回覆列表依建立順序，父必在子前。
+
+### timeline（扇出策略）
+
+**D13 baseline：讀取時合併（fan-out on read）**
+- 選項：寫入時扇出、讀取時合併、hybrid（一般帳號寫入時扇出，celebrity 讀取時合併）
+- 選擇（v1 / baseline）：讀取時合併。讀 timeline 時取「自己 + 目前追蹤的每個人」各自最新的 `limit + 2` 筆，依節點批次並行讀取後合併排序。
+- 取捨：寫入最輕（發文只寫作者自己那台）；新鮮度最佳（確認後立刻可見，G4(a)）；取消追蹤立刻生效（只讀目前的 following，G4(e)）；沒有 worker 與佇列，不必處理 worker 被殺。代價是讀取成本隨追蹤人數增加，且 celebrity 所在節點會被大量讀取。
+- 待討論：是否在 final 改為 hybrid 作為效能改進（見第 11 節）。
+- 測試：public suite G4（翻頁、取消追蹤、3 秒新鮮度）通過；自己的 G4 新鮮度 checker 待補。
+
+### cache（快取與 read-your-writes）
+
+**D14 v1 不使用快取**
+- 選項：app 內快取 timeline 清單；快取不可變的貼文內容；不快取
+- 選擇：不快取；所有讀取直接讀負責的 Redis（無 replica，永遠是最新值）
+- 取捨：3 台 app 各有自己的快取，新舊不一：使用者先在 app-1 看到新貼文 X，下一次請求落到 app-2 的舊快取，X 消失 → 違反 G2(b)。所以「最新項目清單」與 `liked_by_me` 不可快取；只有建立後不會改變的貼文文字、作者、author_seq 可以安全快取。v1 先不快取，若 perf 顯示瓶頸再加入「只快取不可變內容」。
+- G2(a) read-your-writes：寫入在回 2xx 前已進入唯一負責的 Redis，之後任何 app 讀取都讀同一份。
+
+### fault（故障與重試）
+
+**D3 耐久性：AOF `appendfsync always`、`maxmemory 450mb`、`noeviction`**
+- 選項：無持久化（範本原狀）、RDB 快照、AOF `everysec`、AOF `always`
+- 選擇：AOF `always`；`--save ""` 關閉 RDB；`maxmemory` 為容器上限 700M 的 64%；`noeviction`；healthcheck `redis-cli ping`
+- 取捨：回覆 2xx 前資料已寫入硬碟，kill -9 不丟。`everysec` 在程序被殺時其實也不丟（資料已交給作業系統），只在主機斷電時可能丟最後 1 秒；`always` 較直白、較慢，待 perf 實測。`maxmemory` 防止被 Docker OOM kill；`noeviction` 確保記憶體滿時拒絕寫入而不是偷刪資料。
+- 測試：`tests/test_durability.py::test_redis_survives_kill`（3 台皆保留資料，重啟 0.1–0.2 秒）
+- fix_commit：`d30ac80`（失敗的測試在 `8ac63fb`）
+
+**D5 故障時：回 503、等原容器重啟、絕不改送別台**
+- 某台 Redis 連不到（被殺或暫停）：該請求回 503，grader 會重試；其餘約 2/3 照常。
+- **讀取不回傳部分結果**（約束 C5）：timeline 少一台的資料，看過的項目會消失（G2(b)）、翻頁會漏（G4(d)）。
+- **環的成員只由設定決定**：暫時連不到的節點不可把 key 改送別台（那台沒有資料，會讀成「不存在」並造成資料分裂）。講義 p.132：routing availability ≠ data durability。
+- app 端：Redis 連線逾時 2 秒、連線逾時 1 秒；用服務名稱連線（重啟後 IP 可能改變）；redis-py 斷線後自動重連；Lua 腳本以 EVALSHA 執行，節點重啟後自動重新載入。
+- nginx：上游錯誤、逾時、502、503 時改送下一台 app（最多 3 次）；POST 不自動重送（nginx 預設），由 grader 以相同 request_id 重試。
+
+**D8 回覆跨兩台：三個可安全重做的步驟**
+1. **回覆者的節點**（`CLAIM_REPLY`）：登記 request_id。首次：配發 seq、ts，決定 reply_id，記入紀錄（處理中）。重送：指紋不同 → 409；已完成 → 回原回應；處理中 → 沿用記下的值繼續。
+2. **貼文作者的節點**（`ADD_REPLY`）：reply_id 已存在 → 不做事；否則檢查貼文與父回覆存在（否則 404），寫入回覆並加入回覆列表。
+3. **回覆者的節點**（`FINISH_REPLY`）：加入 authored（`ZADD` 本身冪等），標記完成，回 201。
+- 任一步之後當機，以相同 request_id 重送都會從中斷處接續，最後剛好一則回覆、一筆 timeline 項目、相同回應。關鍵是 reply_id 在第 1 步決定並記下。
+- 這是以「可重做步驟 + 確定性 ID」取代跨節點交易的做法。
+
+**追蹤（跨兩台、非原子）**
+- `PUT/DELETE following` 寫兩個 set（u 的 following、v 的 followers），可能在不同台。兩者皆冪等，中途失敗時 grader 重送即收斂。先寫 following：timeline 依它決定看到什麼，取消追蹤立刻生效。
+- 按讚、追蹤及其取消一律同步完成，不進佇列（15 秒規則，約束 C6）。
+
+## 4. 資料模型
+
+### Key 一覽（實作版）
+
+| 所在節點 | Key | 型別 | 內容 |
+|---|---|---|---|
+| 使用者 u | `u:{u}` | Hash | `seq`（author_seq 計數器）、`lastts`（上次配發的 ts）。**存在 = 使用者存在** |
+| 使用者 u | `u:{u}:following` | Set | u 追蹤的人 |
+| 使用者 u | `u:{u}:followers` | Set | 追蹤 u 的人（hybrid 扇出與 celebrity 判斷用） |
+| 使用者 u | `u:{u}:authored` | Sorted Set | u 的貼文與回覆；分數 = ts（毫秒）；成員 = `P{post_id}` 或 `R{reply_id}␟{post_id}` |
+| 使用者 u | `u:{u}:req:{rid}` | Hash | 冪等紀錄：`fp`（指紋）、`pid` 或 `rid`、`seq`、`ts`、`done` |
+| 貼文作者 | `p:{pid}` | Hash | `author`、`seq`、`text`、`ts`（Spec Change 後另有 `deleted`） |
+| 貼文作者 | `p:{pid}:likes` | Set | 按讚的使用者 |
+| 貼文作者 | `p:{pid}:replies` | List | reply_id，依建立順序 |
+| 貼文作者 | `p:{pid}:rh` | Hash | reply_id → 回覆 JSON（`reply_id`、`author`、`author_seq`、`parent_reply_id`、`text`） |
+
+### Lua 腳本（每段在單一節點上原子執行，`app/store.py`）
+
+| 腳本 | 節點 | 用途 | 對應 |
+|---|---|---|---|
+| `CREATE_POST` | 作者 | 冪等檢查、配發 seq/ts、寫貼文、加入 authored、最後寫紀錄 | G1、C1、C3 |
+| `CLAIM_REPLY` | 回覆者 | 回覆第 1 步 | D8、C3 |
+| `ADD_REPLY` | 貼文作者 | 回覆第 2 步；回覆與回覆數一起寫 | G1、C2 |
+| `FINISH_REPLY` | 回覆者 | 回覆第 3 步；內容先、索引後 | G3、C4 |
+| `LIKE` | 貼文作者 | 確認貼文存在並 `SADD`／`SREM` | G1、D6 |
+| `READ_POST` | 貼文作者 | 貼文頁的一致快照（回覆數 = 回傳的回覆數） | G1 |
+
+### API 對照
+
+| API | 檢查（400 → 403 → 404） | 讀寫 |
+|---|---|---|
+| `POST /admin/users:bulk` | body 格式 → token | 每個使用者 `HSETNX u:{u} seq 0`（已存在忽略），依節點批次 |
+| `POST /admin/reset` | token | 3 台 `FLUSHALL` |
+| `POST /users/{u}/posts` | 標頭、body、文字長度 → 身分 → 使用者 | `CREATE_POST` |
+| `POST /posts/{p}/replies` | 標頭、body → 使用者、貼文、父回覆（無 403） | D8 三步驟 |
+| `PUT /users/{u}/following/{v}` | 標頭、u = v → 身分 → u、v 存在 | `SADD` following、followers |
+| `DELETE /users/{u}/following/{v}` | 標頭 → 身分 → u、v 存在 | `SREM` 兩邊 |
+| `PUT/DELETE /posts/{p}/likes/{u}` | 標頭 → 身分 → 使用者、貼文 | `LIKE` |
+| `GET /users/{u}/timeline` | 標頭、limit ∈ [1,100]、cursor → 身分 → 使用者 | D13 讀取時合併 → 補內容（已刪除者略過） |
+| `GET /posts/{p}` | 標頭 → 使用者、貼文 | `READ_POST` |
+
+## 5. Guarantee 如何成立
+
+### design.json 的 consistency guarantee table（草稿）
+
+| operation | consistency | mechanism | verified_by |
+|---|---|---|---|
+| post | strong | 寫入唯一負責的 Redis（AOF always）後才回 201；冪等紀錄與貼文在同一段 Lua | public suite G1、S1；待補 `tests/run.py` |
+| reply | strong | 三步驟可重做，第 2 步在貼文所在節點原子寫入回覆與回覆列表 | 同上 |
+| like | strong | 單一 `SADD`/`SREM`，與貼文存在檢查同一段 Lua | public suite G1 |
+| follow | strong | 兩個 set 皆在回 204 前寫入；timeline 讀 following 即時生效 | public suite G4 取消追蹤 |
+| read_timeline | read_your_writes | 每次讀取都讀各來源的最新資料（無快取、無 replica）；不宣稱 strong，因一頁合併多個節點、沒有共同快照 | `tests/run.py::check_pagination`、public suite G2 |
+| read_post | strong | 一段 Lua 在貼文所在節點讀出快照 | public suite S1、G1 |
+
+（若 final 改為 hybrid 扇出，read_timeline 對一般帳號的貼文會變成 eventual，max_staleness ≤ 3 秒。）
+
+### G1～G5 對照
+
+| Guarantee | 由什麼保證 | 約束 |
+|---|---|---|
+| G1 讚數 | set：重複不增加、不可能為負、`SCARD` 精確 | — |
+| G1 回覆數 | 與回覆在同一段 Lua `RPUSH`，`LLEN` 精確；讀取為一致快照 | C2 |
+| G1 冪等 | 紀錄 + 指紋，與寫入同一段 Lua；回覆用可重做三步驟 | C1 |
+| G2(a) | 無 replica、無快取，回 2xx 前已寫入 | C4 |
+| G2(b) | 同上；項目除取消追蹤外不消失；讀取不回部分結果 | C5 |
+| G3 | 內容先、索引後；回覆前檢查貼文與父回覆 | C2、C4 |
+| G4(a) | 讀取時合併，確認後立即可見 | — |
+| G4(b) | sorted set 成員唯一 | — |
+| G4(c) | 依 ts；同作者 ts 嚴格遞增且與 seq 同步 | C3 |
+| G4(d) | keyset cursor | C5 |
+| G4(e) | 讀取時只取目前的 following | — |
+| G5 | AOF always；Lua 腳本整段寫入 AOF；重送冪等；故障回 503 不改送別台 | C1、C5 |
+
+### 設計約束
+- **C1**：冪等紀錄與寫入在同一個原子操作；跨節點時改用可安全重做的步驟。
+- **C2**：回覆、回覆列表、父回覆、貼文在同一台。
+- **C3**：同作者的 seq 與 ts 一起配發，ts 嚴格遞增。
+- **C4**：內容先、索引後；全部完成才回 2xx。
+- **C5**：任一節點連不到時讀取回 503，不回部分結果。
+- **C6**：按讚、追蹤及其取消同步處理，不進佇列。
+
+## 6. 容錯範圍（fault_scope）
+
+| 層級 | 宣稱 | 說明 |
+|---|---|---|
+| app_instance | true | app 無狀態，任一台被殺時 nginx 改送其他台；demo 第 5 步驗證 |
+| data_node | true | 單一 Redis 被 kill 或暫停時，已確認寫入不遺失（AOF），恢復後 30 秒內完整服務；**故障期間該節點負責的約 1/3 請求回 503** |
+| host | false | 所有容器在同一台主機，不宣稱跨主機容錯 |
+| az | false | 同上 |
+
+## 7. 資源配置（v1）
 
 | 服務 | 台數 | 每台 CPU | 每台記憶體 | 小計 |
 |---|---|---|---|---|
 | entry（nginx） | 1 | 0.5 | 128 MB | 0.5 / 128 MB |
 | app | 3 | 1.0 | 256 MB | 3.0 / 768 MB |
-| Redis | 3 | 0.6 | 700 MB | 1.8 / 2,100 MB |
-| worker（若需要） | 1 | 0.5 | 256 MB | 0.5 / 256 MB |
-| 合計 | | | | 5.8 / 3,252 MB |
+| data（Redis） | 3 | 0.6 | 700 MB（maxmemory 450 MB） | 1.8 / 2,100 MB |
+| **合計** | | | | **5.3 vCPU / 2,996 MB**（上限 6 / 4,096） |
 
-## Step 1b｜資料模型（12/6 確認）
+剩餘 0.7 vCPU、約 1.1 GB，保留給可能的 worker（hybrid 扇出）或調整。記憶體估算：最大的 perf 階段約 5.4 萬筆寫入，讀取時合併不複製 timeline，遠低於 3 × 450 MB；跑完 perf 以 `INFO memory` 驗證。
 
-設計順序：邏輯模型 → 每個 API 的存取模式 → Redis 結構 → 分區鍵。key 名稱中的 `{...}` 目前只代表 ID，分區鍵另見下一節。
+## 8. 驗證與證據
 
-### D6 取消 = 從 set 移除（不用狀態欄位）
-- 考慮過：狀態欄位（軟刪除）+ 計數器、tombstone
-- 理由：set 成員關係本身就是 boolean；`like_count = SCARD` 必定精確且不可能為負。tombstone 是為了「多份 replica 對帳時刪除被復活」而存在；我們每個 key 只有單一節點負責（D2），不需要。請求亂序由「同步處理、不排隊」避免（grader 對同一組會等回應或 15 秒才送下一個）。
-- 對照課程：W12 Bigtable SSTable 的刪除標記（✕ t12）＝ tombstone；作業學習目標 2「CRDT 與 counter 的取捨」。
+### 測試
 
-### Key 一覽
-
-| Key | 型別 | 內容 | 說明 |
-|---|---|---|---|
-| `user:{u}` | Hash | `seq` | 存在 = 使用者存在；`seq` 是 author_seq 計數器 |
-| `post:{p}` | Hash | `author`、`author_seq`、`text`、`ts` | `ts` = 伺服器確認時間（毫秒） |
-| `post:{p}:likes` | Set | user_id | `like_count = SCARD`、`liked_by_me = SISMEMBER` |
-| `post:{p}:replies` | List | reply_id（建立順序） | `reply_count = LLEN`；父回覆必先建立，故父在子前 |
-| `reply:{r}` | Hash | `post_id`、`parent_reply_id`（null 存空字串）、`author`、`author_seq`、`text`、`ts` | 回覆本體 |
-| `following:{u}` | Set | u 追蹤的人 | timeline 過濾用（G4(e)） |
-| `followers:{v}` | Set | 追蹤 v 的人 | 扇出對象；`SCARD` ≥ 1,000 即 celebrity |
-| `authored:{u}` | Sorted Set | `p:{id}`／`r:{id}`，分數 `ts` | u 自己的貼文與回覆 |
-| `timeline:{u}` | Sorted Set | 同上 | 僅在採用寫入時扇出時存在（Step 4/5 決定） |
-| `req:{u}:{rid}` | Hash | `fp`（操作種類 + 目標 + 內容）、`resp` | idempotency；同 rid 不同 fp → 409（跨端點重用也會 409） |
-
-### API 對照
-
-| API | 404 檢查 | 讀寫 | 原子 |
-|---|---|---|---|
-| `POST /admin/users:bulk` | — | 不存在才建立 `user:{u}`（seq = 0） | — |
-| `POST /admin/reset` | — | 3 台 `FLUSHALL` | — |
-| `POST /users/{u}/posts` | `user:{u}` | 查 `req` → seq+1 → `post:{p}` → `authored:{u}` → `req` | req + post |
-| `POST /posts/{p}/replies` | user、`post:{p}`、父回覆（存在且屬於 p） | 查 `req` → seq+1 → `reply:{r}` → `RPUSH replies` → `authored:{u}` → `req` | req + reply + 回覆列表 |
-| `PUT/DELETE following` | `user:{u}`、`user:{v}` | `SADD`/`SREM` 兩個 set；u = v → 400（先於 404） | 否（重送收斂） |
-| `PUT/DELETE likes` | `user:{u}`、`post:{p}` | `SADD`/`SREM post:{p}:likes` | 單一指令 |
-| `GET timeline` | `user:{u}` | 取項目 → 依 `following:{u}` 過濾 → 補每項的內容、讚數、回覆數、liked_by_me | — |
-| `GET /posts/{p}` | user、`post:{p}` | post + 計數 + `LRANGE replies` → 各 `reply:{r}` | — |
-
-檢查順序 400 → 403 → 404；`POST replies` 路徑無 user，故無 403。`limit` 範圍 [1,100]、無效 cursor → 400，cursor 格式須可驗證。
-
-### Guarantee 檢核結果
-
-| Guarantee | 由什麼保證 | 前提（→ 設計約束） |
+| 測試 | 驗證什麼 | 執行 |
 |---|---|---|
-| G1 讚數 | set：重複不增加、不可能為負、SCARD 精確 | — |
-| G1 回覆數 | 與回覆在同一 Lua 內 `RPUSH`，`LLEN` 精確 | C2 |
-| G1 idempotency | `req` 紀錄 + 指紋；重送回原回應，內容不同 409 | C1（檢查與寫入須原子，防兩個重複請求同時抵達） |
-| G2(a) read-your-writes | 無 replica、無 cache，回 2xx 前已寫入；永遠讀最新 | C4 |
-| G2(b) monotonic reads | 同上；項目除取消追蹤外不會消失 | C5 |
-| G3 因果 | 回覆寫入前檢查貼文、父回覆存在；貼文與回覆不可刪 | C2、C4 |
-| G4(b) 不重複 | sorted set 成員唯一；合併時以成員 id 去重 | — |
-| G4(c) 排序 | 依 `ts`；同作者依 author_seq | C3 |
-| G4(d) 翻頁 | cursor =（ts, 成員 id），不用 offset | C5 |
-| G4(e) 取消追蹤 | 讀取時依 `following:{u}` 過濾 | — |
-| G4(a) 新鮮度 | 待 Step 4/5 扇出設計 | — |
-| G5 | AOF always；Lua 腳本整段寫入 AOF；重送 idempotent | C1；跨節點多步驟須可安全重做 |
+| `tests/test_durability.py::test_redis_survives_kill` | 每台 Redis 被 kill -9 後重啟，已確認的寫入仍在，恢復 < 30 秒 | `make durability`（需 Docker） |
+| `tests/test_ring.py` | 路由一致、3 台平衡、3→4 台只搬約 1/4 且只搬到新節點 | `python3 tests/test_ring.py` |
+| `tests/run.py::check_pagination` | 翻頁完整、不重複、新到舊（G4(c)(d)） | `make test`（測試容器，只用標準函式庫） |
+| `public_suite/run.py` | 官方 API 規格與基本 G1–G4 | `BASE_URL=http://localhost:8080 ADMIN_TOKEN=dev python3 public_suite/run.py` |
 
-### 設計約束（分區鍵與實作必須滿足）
-- **C1**：發文的 `req` 紀錄必須和貼文寫在同一個原子操作；回覆的 `req` 紀錄與回覆亦同，或改用「每一步都可安全重做」的多步驟流程。
-- **C2**：`reply:{r}`、`post:{p}:replies`、父回覆、`post:{p}` 必須在同一台（回覆寫入、父回覆檢查、回覆數一次完成）。
-- **C3**：同一作者的 `seq` 與 `ts` 要一起配發，且 `ts` 對同一作者嚴格遞增；否則並行的兩則操作可能出現「seq 較大但 ts 較小」，timeline 排序違反 G4(c)。
-- **C4**：寫入順序是「內容先、索引後」：先寫貼文／回覆本體，再寫 `authored`／`timeline`；全部完成才回 2xx。否則可能在 timeline 看到回覆，貼文頁卻找不到它（G3）。
-- **C5**：某台資料節點連不到時，讀取要回 503，**不可回傳缺一部分的結果**；否則使用者看過的項目會「消失」（G2(b)）、翻頁會漏資料（G4(d)）。
-- **C6**：按讚、追蹤及其取消一律同步處理，不進佇列（15 秒規則）。
+v1 結果：public suite **53/53** 通過（S1 38、G1 5、G2 2、G3 2、G4 6）；`make test`、`make durability` 通過。
 
-## Step 1c｜分區鍵（12/7 確認）
+### fix_commit（測試先失敗、後修正）
 
-### D7 分區鍵以「使用者」為中心，ID 自帶邏輯分區資訊
-| 資料 | 分區鍵 |
-|---|---|
-| `user:{u}`、`authored:{u}`、`following:{u}`、`followers:{u}`、`timeline:{u}`、`req:{u}:*` | u |
-| `post:{p}`、`post:{p}:likes`、`post:{p}:replies` | 貼文作者 |
-| `reply:{r}` | 所屬貼文的作者（與貼文同台） |
+| 主題 | 測試 | 失敗的 commit | fix_commit |
+|---|---|---|---|
+| fault | `tests/test_durability.py::test_redis_survives_kill` | `8ac63fb` | `d30ac80` |
+| partition | `tests/test_ring.py::test_add_node_moves_few_keys` | `d8966df` | `96e295c` |
+| ordering | `tests/run.py::check_pagination` | `e37537e` | `76f69ec` |
+| counter | 待補 | | |
+| timeline | 待補 | | |
+| cache | 待補 | | |
 
-- `post_id` = 作者 id + 作者 seq（例：`u_alice.7`）；`reply_id` = 貼文 id + 回覆者 id + 回覆者 seq（例：`u_alice.7~u_bob.3`）。由 ID 即可算出所在節點；ID 只含邏輯資訊、不含實體台號，節點數改變時 ID 不需改（與 D4 相容）。seq 對同一作者不重複，ID 必唯一。
-- 考慮過：貼文以 `hash(post_id)` 分散。好處是 celebrity 的貼文分散到各台；代價是發文也要跨兩台、讀取時合併多一輪。熱點屬「單篇熱門貼文」層級，分區無法解決（講義 p.135）；20–25 位 celebrity 隨機分布，整體大致平均。
-- 好處：發文在作者那台一段 Lua 完成（滿足 C1、C3）；讀取時合併時 `authored:{v}` 與 v 的貼文內容同台；貼文頁只問一台（C2）。
+## 9. Spec Change：`DELETE /posts/{p}`（未實作）
 
-### D8 回覆跨兩台：三個可安全重做的步驟
-回覆者 u 與貼文作者可能在不同台，無法一段 Lua 完成，改為：
-1. **u 的節點**：登記 `req:{u}:{rid}`。首次：配發 seq 與 ts（同一作者嚴格遞增，C3）、決定 reply_id，記入 req，狀態「處理中」。重送：指紋不同 → 409；已完成 → 回原回應；處理中 → 沿用記下的 seq / reply_id 繼續。
-2. **貼文作者的節點**：reply_id 已存在 → 不做事；否則檢查貼文與父回覆存在（不存在 → 404）、寫 `reply:{r}`、`RPUSH post:{p}:replies`。
-3. **u 的節點**：加入 `authored:{u}`、req 改「完成」並存回應；回 201。
-- 任何一步後當機，grader 以相同 request_id 重送即從中斷處接續；reply_id 在步驟 1 決定，重做步驟 2 不會產生第二則回覆。順序滿足 C4（內容先、索引後）。
-- 這是以「可重做步驟 + 確定性 ID」取代跨節點交易的做法（Demo 題材：回覆跨兩台如何不重複、不遺失）。
+規格見 `spec_change/`；公告見 `../00_說明與公告/公告/1207_SpecChange_時程_Demo方式.md`。加分 3 分，核心 ≥ 70 才計入。
 
-## Spec Change（12/7）：`DELETE /posts/{p}` 的設計影響（草稿，待討論）
+**規則**：作者刪除 204、作者重刪 204、非作者（含已刪之後）403、貼文或使用者不存在 404；刪除後讀取、回覆、按讚、取消讚皆 404；作者立刻、其他人 3 秒內看不到貼文與其回覆；kill／pause 後不可復活；同一貼文的 request_id 重送不可讓它復活；例外：DELETE 送出到確認後 3 秒內，該貼文及其回覆不受 G3、G2(b) 檢查。
 
-規格見 `spec_change/`；公告見 `../00_說明與公告/公告/1207_SpecChange_時程_Demo方式.md`。加分 3 分（語意／3 秒內消失／不復活與容錯，後兩部分須刪除確實生效才計分），核心 ≥ 70 才計入。
+**設計（v1 已預留）**
+- 需要 tombstone：在 `p:{pid}` 寫 `deleted=1` 並保留 `author`，才能區分「已刪除（204／403）」與「從未存在（404）」；它和其他寫入一樣寫入 AOF。v1 的 `ADD_REPLY`、`LIKE`、`READ_POST` 與 timeline 補內容**已檢查 `deleted`**。
+- 一段 Lua 在貼文作者那台刪除讚、回覆列表、回覆內容並寫 tombstone；與回覆第 2 步在同一台，天然互斥 → 並行回覆只會是 201 或 404。
+- 散在別台的 authored 項目不必清：補內容時發現已刪就略過，作者與其他人都立刻看不到。
+- request_id 重送：紀錄仍在，直接回原回應、不重建。
 
-**公告確認的規則**
-- 回應：作者刪除 204；作者重刪 204；**非作者刪除（含已被刪之後）403**；貼文或使用者不存在 404。沒有 request body。
-- 刪除後該貼文的讀取、回覆、按讚、取消讚一律 404；作者**立刻**看不到貼文與其回覆，其他人 **3 秒內**在 `GET /posts/{p}` 與所有 timeline 看不到。
-- **不可復活**：含 kill -9、pause 之後（已確認的刪除與寫入一樣受 G5 保護）；**同一貼文的 `request_id` 重送也不能讓它復活**；author_seq 不重用。
-- **例外**：從 DELETE 送出到確認後 3 秒內，被刪貼文及其回覆不受 G3、G2(b) 檢查；其他貼文照舊。
-- 正式檢查：多位讀者同時讀、刪除與回覆競爭、刪除後 kill 一個容器再驗證。
-- 須在 design.json 的 guarantee table 加一列，並簡述改了哪些地方、花了多少時間。
-
-**設計影響**
-- **需要 tombstone**：「已刪除」須回 204／403，「從未存在」回 404，所以要留下「已刪除、作者是誰」的標記，且它和其他寫入一樣寫入 AOF（不復活、G5）。D6 的「不需要 tombstone」是針對讚／追蹤；貼文刪除是新需求，兩者不衝突。
-- **同台原子刪除**：貼文本體、讚、回覆列表、回覆本體都在貼文作者那台（D7），一段 Lua 一次刪除並寫 tombstone；與回覆的步驟 2 在同一台，天然互斥 → 並行時回覆只會是 201（刪除前寫入，隨後一起刪）或 404。
-- **`request_id` 重送不復活**：`req:{u}:{rid}` 紀錄保留，重送時直接回傳原回應，不重建貼文（現有設計自然滿足；實作時要確認不會因「貼文不存在」而走到建立流程）。
-- **散在別台的索引延後清理**：`authored:{回覆者}`、`timeline:*` 中指向已刪貼文或其回覆的項目，讀取補內容時發現貼文已刪就跳過 → 作者與其他人都立刻看不到（優於 3 秒要求）。
-- 設計原則回顧：Step 1 已提醒「不要寫死資料永遠不會消失」；目前唯一依賴此假設的是 G3 的檢查邏輯，例外規則已涵蓋。
-
-## 已知風險與應對
+## 10. 已知風險
 
 | 風險 | 會破壞 | 應對 | 狀態 |
 |---|---|---|---|
-| 範本的 Redis 沒開 AOF，`kill -9` 會丟資料 | G5 | 開 AOF；先寫「寫入 → kill → 資料還在」測試，看它失敗再修（`fix_commit` 素材） | 待實作 |
-| Redis 超過容器記憶體上限被 OOM kill | G5、可用性 | `maxmemory` < 容器上限 | 待實作 |
-| 記憶體滿時自動刪資料（eviction） | G5 | `noeviction` | 待實作 |
-| AOF 重寫時 fork 造成記憶體暫增 | 可用性 | `maxmemory` 留 30–40% 空間 | 待實作 |
-| Lua 腳本中途出錯，已寫入的不會撤銷（例如記了 request_id 卻沒建貼文） | G1、G5 | 先做完所有檢查再開始寫，寫入階段不做會失敗的事 | 待實作 |
-| 追蹤的兩個集合可能在不同節點，中途失敗會不一致 | G4(e) | 寫入 idempotent，grader 重送後收斂；寫入順序待 timeline 設計時決定 | 待設計 |
-| 讀 replica 讀到舊資料 | G2 | 不使用 replica | 已決定 |
-| failover 時遺失未複製的已確認寫入 | G5 | 不做自動 failover，等原容器重啟 | 已決定 |
-| 容器重啟後 IP 改變 | 可用性 | 用服務名稱連線、client 自動重連 | 待實作 |
-| 分區對應存在 Redis 裡，該台掛掉就失效 | 可用性 | 對應寫死在 app | 已決定 |
-| timeline 為省記憶體而截斷，翻頁會漏資料 | G4(d) | timeline 設計時處理（舊頁改讀取時合併等） | 待設計（Step 4/5） |
-| celebrity 發文的扇出寫入暴增（上千個 timeline） | 效能、G4(a) | hybrid 扇出：celebrity 的貼文不推送，讀取時合併（Step 5） | 待設計 |
-| celebrity 所在節點被所有粉絲的 timeline 讀取集中打 | 效能 | 先量測；選項：app 快取**不可變**的貼文內容（安全）；不快取「最新項目清單」（不同 app 快取新舊不一會違反 G2(b)） | 待量測 |
-| 熱門貼文頁每次讀最多 500 則回覆 | 效能 | 回覆不可修改 → 可在回覆列表中直接存完整內容，一個指令取回全部 | 待設計 |
-| 熱門貼文的讚集中在單一 key | 效能 | `SADD`/`SREM` 為 O(1)，預期非瓶頸；以 perf 驗證 | 待量測 |
-| 單台資料節點故障期間 1/3 寫入失敗 | 確認率 ≥ 95% | 回 503 讓 grader 重試；30 秒內恢復 | 已決定 |
-| 某台連不到時回傳缺一部分的 timeline | G2(b)、G4(d) | 回 503，不回部分結果（C5） | 待實作 |
-| 同一作者並行操作的 seq 與 ts 順序不一致 | G4(c) | seq 與 ts 一起配發、ts 對同作者嚴格遞增（C3） | 待設計 |
-| 測試容器評分時沒有對外網路，執行時才下載套件會失敗 | M1（測試 8 分） | 套件在 `tests/Dockerfile` build 階段裝好；code freeze 前斷網實測 | 待實作 |
-| `appendfsync always` 的效能成本未知 | 效能 | perf 實測後決定是否改 `everysec` | 待驗證 |
+| Redis 沒開 AOF，kill -9 丟資料 | G5 | AOF always | ✅ 已完成（`d30ac80`） |
+| Redis 超過容器上限被 OOM kill | G5、可用性 | `maxmemory 450mb` | ✅ 已完成 |
+| 記憶體滿時自動刪資料 | G5 | `noeviction` | ✅ 已完成 |
+| AOF 重寫 fork 時記憶體暫增 | 可用性 | maxmemory 只用 64%，關閉 RDB | ✅ 已完成 |
+| Lua 中途出錯不 rollback | G1、G5 | 先檢查後寫入，紀錄最後寫 | ✅ 已完成 |
+| 同作者並行操作 seq 與 ts 不一致 | G4(c) | `_ALLOC` 同時配發、嚴格遞增 | ✅ 已完成 |
+| 某台連不到時回傳部分 timeline | G2(b)、G4(d) | 任何 Redis 錯誤 → 503 | ✅ 已完成 |
+| 重啟後 IP 改變 | 可用性 | 服務名稱連線、自動重連 | ✅ 已完成（待 chaos 實測） |
+| Python `hash()` 各程序不同 | 全部 | MD5 | ✅ 已完成 |
+| 讀 replica 讀到舊資料、failover 丟資料 | G2、G5 | 不用 replica、不做 failover | ✅ 已決定 |
+| 追蹤兩個 set 跨節點、中途失敗 | G4(e) | 冪等，重送收斂；先寫 following | ✅ 已完成 |
+| 資料節點暫停期間 1/3 請求失敗 | 確認率 ≥ 95% | 回 503 讓 grader 重試 | ⏳ 待 chaos 量測 |
+| celebrity 所在節點被大量讀取 | 效能、celebrity hotspot | 先量測；可快取不可變內容（不可快取清單） | ⏳ 待量測 |
+| 追蹤人數多時 timeline 讀取成本高 | 效能 | 候選改進：hybrid 扇出 | ⏳ 待量測 |
+| 熱門貼文頁讀 500 則回覆 | 效能 | 已用一段 Lua + `HMGET` 一次取回 | ✅ 已完成 |
+| 測試容器評分時沒有網路 | M1 | `tests/run.py` 只用標準函式庫 | ✅ 已完成（待斷網實測） |
+| `appendfsync always` 的效能成本 | 效能 | perf 實測後決定 | ⏳ 待量測 |
+| 每台 app 只有 1 個 uvicorn 程序 | 效能、scale-out | perf 後調整 worker 數 | ⏳ 待量測 |
 
-## 下一步
-- Step 1 設計完成。接著：compose 設定（AOF、資源）＋第一個測試（寫入 → kill → 資料還在）。
+## 11. 待討論與待辦
+
+### pre-check（12/10）前
+- [x] API 全部實作（刪除貼文除外），public suite 53/53
+- [ ] **push 到 GitHub**（目前遠端只有範本）
+- [ ] 乾淨環境實測：fresh clone → `docker compose up -d` → `/health` → public suite → `tools/check_repo.py --docker`
+
+### 之後要一起討論的設計
+1. **timeline 改進**：維持讀取時合併，或改為 hybrid 扇出（需要 worker、佇列、worker 被殺時的處理、celebrity 門檻）。這很可能就是 baseline → final 的改進題目。
+2. **快取**：是否快取不可變的貼文內容；回覆列表是否反正規化。
+3. **效能調整**：uvicorn worker 數、資源分配（ρ ≥ 1.6）、`appendfsync always` vs `everysec`。
+4. **`make chaos`**：注入哪些故障、怎麼計算 `acked_writes` 與 `lost_acked_writes`、產生 `results/chaos.json`。
+5. **`tests/run.py` 的 G1～G4 checker**：怎麼製造並行、重送、亂序，又不對正確實作誤報（M1 8 分）。
+6. **Spec Change**：實作 `DELETE /posts/{p}`。
+
+### 之後要一起讀懂的程式（Demo 與投影片需要）
+- [x] `CREATE_POST`（G1 冪等，投影片第 2 頁）
+- [x] `LIKE`、`ADD_REPLY`、`READ_POST`（G1 計數）
+- [ ] `create_reply` 三步驟（進行中：兩個小問題未回答）
+- [ ] `timeline` 與翻頁 bug
+- [ ] `main.py` 的檢查順序
+
+### 繳交前
+- [ ] 打 `baseline` tag，跑 `perf.py run --tag baseline`
+- [ ] 找出瓶頸、做改進、打 `final` tag、跑完整 perf
+- [ ] `docs/design.json`、`docs/design.pdf`、README 架構說明、`ai_log.md` 補滿 3 個案例
+- [ ] counter、timeline、cache 三類各補一組「測試失敗 → 修正」
